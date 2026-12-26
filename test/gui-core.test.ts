@@ -47,7 +47,7 @@ describe("Desktop GUI core & manifest", () => {
   test("gui/plugin.toml targets contract 1.22 with server-write capability and valid entry", () => {
     const guiDir = resolve(import.meta.dir, "../gui")
     const toml = readFileSync(resolve(guiDir, "plugin.toml"), "utf8")
-    expect(toml).toContain('id = "explain-question"')
+    expect(toml).toContain('id = "opencode-spark"')
     expect(toml).toContain('contract = "1.22"')
     expect(toml).toContain('entry = "init.ts"')
     expect(toml).toContain('"server-write"')

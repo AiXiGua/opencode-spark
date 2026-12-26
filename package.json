@@ -1,12 +1,12 @@
 {
-  "name": "opencode-explain-question",
+  "name": "opencode-spark",
   "version": "0.1.0",
-  "description": "OpenCode v2 plugin (TUI + Desktop) that explains agent questions and every option in context without polluting session history.",
+  "description": "Multi-feature UX enhancement plugin for OpenCode v2 (TUI + Desktop). First feature: Question Explanation — explain agent questions and each option in context without polluting session history.",
   "type": "module",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/AiXiGua/opencode-explain-question.git"
+    "url": "git+https://github.com/AiXiGua/opencode-spark.git"
   },
   "exports": {
     "./tui": "./src/tui.tsx",
@@ -49,5 +49,9 @@
     "@types/bun": "^1.3.0",
     "solid-js": "^1.9.0",
     "typescript": "^5.8.0"
+  },
+  "homepage": "https://github.com/AiXiGua/opencode-spark#readme",
+  "bugs": {
+    "url": "https://github.com/AiXiGua/opencode-spark/issues"
   }
 }

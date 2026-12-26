@@ -1,6 +1,6 @@
-# opencode-explain-question
+# opencode-spark ✨
 
-一个面向 **OpenCode v2**（同时支持 **TUI 终端** 与 **Desktop 桌面端**）的插件：当 Agent 发起提问时，在问题框正上方提供一键「✨ 解释这个问题」入口，结合**当前会话上下文**，用通俗易懂的 Markdown 展开解释题目背景以及各个选项的含义、权衡与适用场景——**且不会污染主会话历史**。
+**opencode-spark** 是一个面向 **OpenCode v2**（同时支持 **TUI 终端** 与 **Desktop 桌面端**）的多功能体验增强插件。当前的第一个功能是 **问题解释（Question Explanation）**：当 Agent 发起提问时，在问题框正上方提供一键「✨ 解释这个问题」入口，结合**当前会话上下文**，用通俗易懂的 Markdown 展开解释题目背景以及各个选项的含义、权衡与适用场景——**且不会污染主会话历史**。
 
 ## 功能亮点
 
@@ -19,7 +19,7 @@
 使用 OpenCode CLI 添加：
 
 ```bash
-opencode plugin add github:AiXiGua/opencode-explain-question
+opencode plugin add github:AiXiGua/opencode-spark
 ```
 
 或者手动添加到全局或项目配置 `opencode.json` / `opencode.jsonc`：
@@ -28,7 +28,7 @@ opencode plugin add github:AiXiGua/opencode-explain-question
 {
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
-    "github:AiXiGua/opencode-explain-question"
+    "github:AiXiGua/opencode-spark"
   ]
 }
 ```
@@ -42,7 +42,7 @@ opencode plugin add github:AiXiGua/opencode-explain-question
 ```json
 {
   "plugins": [
-    "github:AiXiGua/opencode-explain-question"
+    "github:AiXiGua/opencode-spark"
   ]
 }
 ```
@@ -51,19 +51,19 @@ opencode plugin add github:AiXiGua/opencode-explain-question
 
 1. 克隆仓库并安装依赖：
    ```bash
-   git clone https://github.com/AiXiGua/opencode-explain-question.git
-   cd opencode-explain-question
+   git clone https://github.com/AiXiGua/opencode-spark.git
+   cd opencode-spark
    bun install
    ```
 2. 在 `opencode.json(c)` 中配置本地目录路径：
    ```jsonc
    {
-     "plugins": ["/path/to/opencode-explain-question"]
+     "plugins": ["/path/to/opencode-spark"]
    }
    ```
 3. 桌面端单独热调试 GUI 目录：
    ```bash
-   opencode-desktop --plugin-dir /path/to/opencode-explain-question/gui --plugin-hot
+   opencode-desktop --plugin-dir /path/to/opencode-spark/gui --plugin-hot
    ```
 
 ## 可选配置（`options`）
@@ -72,7 +72,7 @@ opencode plugin add github:AiXiGua/opencode-explain-question
 {
   "plugins": [
     {
-      "package": "github:AiXiGua/opencode-explain-question",
+      "package": "github:AiXiGua/opencode-spark",
       "options": {
         "language": "简体中文"
       }

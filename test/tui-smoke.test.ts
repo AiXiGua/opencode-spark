@@ -5,7 +5,7 @@ describe("TUI plugin module export", () => {
   test("exports a valid @opencode/plugin/tui Definition", () => {
     expect(tuiPlugin).toBeDefined()
     expect(typeof tuiPlugin.id).toBe("string")
-    expect(tuiPlugin.id).toBe("opencode.explain-question")
+    expect(tuiPlugin.id).toBe("opencode-spark")
     expect(typeof tuiPlugin.setup).toBe("function")
   })
 })

@@ -19,7 +19,7 @@ import {
   type FormLike,
 } from "./core/index.js"
 
-const PLUGIN_ID = "opencode.explain-question"
+const PLUGIN_ID = "opencode-spark"
 
 function createMarkdownSyntaxStyle(
   theme: ReturnType<typeof usePlugin>["theme"],
