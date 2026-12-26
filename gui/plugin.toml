@@ -1,0 +1,8 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "explain-question"
+name = "Explain Question"
+version = "0.1.0"
+contract = "1.22"
+description = "Explain pending agent questions and every option in context without polluting session history."
+entry = "init.ts"
+capabilities = ["server-write"]
