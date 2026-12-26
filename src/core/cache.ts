@@ -14,7 +14,7 @@ const IDLE_ENTRY: ExplainEntry = Object.freeze({
 })
 
 /**
- * Per-form explanation cache with stale-attempt protection.
+ * Per-question explanation cache (keyed by questionCacheKey) with stale-attempt protection.
  * Errors are never treated as cached ready results so retry works immediately.
  */
 export class ExplainCache {
@@ -84,6 +84,23 @@ export class ExplainCache {
     this.entries.delete(key)
   }
 
+  /** All keys currently held (including loading/error entries). */
+  keys(): string[] {
+    return [...this.entries.keys()]
+  }
+
+  /** Deletes every entry whose key belongs to the given form id. Returns true when anything was removed. */
+  deleteForm(formID: string): boolean {
+    let removed = false
+    for (const key of this.entries.keys()) {
+      if (key.startsWith(`${formID}:`)) {
+        this.entries.delete(key)
+        removed = true
+      }
+    }
+    return removed
+  }
+
   prune(activeKeys: ReadonlySet<string>): void {
     for (const key of this.entries.keys()) {
       if (!activeKeys.has(key)) {
@@ -96,3 +113,4 @@ export class ExplainCache {
     this.entries.clear()
   }
 }
+

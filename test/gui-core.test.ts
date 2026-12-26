@@ -39,7 +39,7 @@ describe("Desktop GUI core & manifest", () => {
   test("stays in parity with shared src/core prompt & signature", () => {
     expect(guiIsQuestionForm(form)).toBe(true)
     expect(guiSignature(form)).toBe(coreSignature(form))
-    expect(guiBuildPrompt(form)).toBe(coreBuildPrompt(form))
+    expect(guiBuildPrompt(form, 0)).toBe(coreBuildPrompt(form, 0))
     expect(guiExtractText({ data: { text: "ok" } })).toBe("ok")
     expect(guiPickActive(extractFormsList({ data: [form] }))).toEqual(form)
   })

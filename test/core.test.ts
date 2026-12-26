@@ -113,19 +113,21 @@ describe("question form detection & normalization", () => {
 
 describe("prompt builder & response extraction", () => {
   test("builds prompt forbidding tool calls and including all questions and options", () => {
-    const prompt = buildExplainPrompt(sampleQuestionForm)
+    const prompt = buildExplainPrompt(sampleQuestionForm, 0)
     expect(prompt).toContain("Do NOT call any tools")
     expect(prompt).toContain("请勿调用任何工具")
     expect(prompt).toContain("Which authentication flow should we implement?")
     expect(prompt).toContain("JWT (Recommended)")
     expect(prompt).toContain("Stateless access & refresh tokens")
     expect(prompt).toContain("Session Cookie")
-    expect(prompt).toContain("多选")
     expect(prompt).toContain("允许自定义输入")
+    // Only the selected (first) question is included
+    expect(prompt).not.toContain("Which clients need to be supported?")
+    expect(prompt).toContain("Explain ONLY question 1 of 2")
   })
 
   test("supports custom language option", () => {
-    const prompt = buildExplainPrompt(sampleQuestionForm, { language: "English" })
+    const prompt = buildExplainPrompt(sampleQuestionForm, 0, { language: "English" })
     expect(prompt).toContain("请使用 English 回复")
   })
 

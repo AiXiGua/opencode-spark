@@ -3,12 +3,18 @@ import { SyntaxStyle, TextAttributes, type ScrollBoxRenderable } from "@opentui/
 import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js"
 import {
   buildExplainPrompt,
+  clampQuestionIndex,
   ExplainCache,
   extractGenerateText,
   formatErrorMessage,
+  getSelectedQuestion,
   normalizeQuestionForm,
   pickActiveQuestionForm,
+  questionCacheKey,
   questionFormSignature,
+  questionPositionText,
+  questionSwitcherLabel,
+  stepQuestionIndex,
   type ExplainEntry,
   type FormLike,
 } from "./core/index.js"
@@ -53,12 +59,30 @@ function getActiveQuestionForm(
   return pickActiveQuestionForm(allForms)
 }
 
+function questionCount(form: FormLike): number {
+  return normalizeQuestionForm(form).questions.length
+}
+
+/** Title line for the dialog: "第 2/3 题 · 标题" for multi-question forms. */
+function dialogTitle(form: FormLike, index: number): string {
+  const count = questionCount(form)
+  const selected = getSelectedQuestion(form, index)
+  const label = questionSwitcherLabel(selected, 40)
+  if (count > 1) {
+    return `✨ 问题解释 · 第 ${questionPositionText(index, count)} 题${label ? ` · ${label}` : ""}`
+  }
+  return `✨ 问题解释${label ? ` · ${label}` : ""}`
+}
+
 export default Plugin.define({
   id: PLUGIN_ID,
   setup(context) {
     const cache = new ExplainCache()
     const [revision, setRevision] = createSignal(0)
+    // Inline expansion is per form.
     const [expandedByForm, setExpandedByForm] = createSignal<Record<string, boolean>>({})
+    // Selected question index is per form signature; a new form starts at 0.
+    const [selectedByForm, setSelectedByForm] = createSignal<Record<string, number>>({})
 
     const bump = () => setRevision((v) => v + 1)
 
@@ -67,9 +91,19 @@ export default Plugin.define({
       setExpandedByForm((prev) => ({ ...prev, [formKey]: open }))
     }
 
-    const readEntry = (formKey: string): ExplainEntry => {
+    const selectedIndex = (form: FormLike) => {
+      const formKey = questionFormSignature(form)
+      return clampQuestionIndex(selectedByForm()[formKey] ?? 0, questionCount(form))
+    }
+    const setSelectedIndex = (form: FormLike, index: number) => {
+      const formKey = questionFormSignature(form)
+      const next = clampQuestionIndex(index, questionCount(form))
+      setSelectedByForm((prev) => ({ ...prev, [formKey]: next }))
+    }
+
+    const readEntry = (cacheKey: string): ExplainEntry => {
       revision()
-      return cache.get(formKey)
+      return cache.get(cacheKey)
     }
 
     const languageOption = () =>
@@ -77,13 +111,13 @@ export default Plugin.define({
         ? context.options.language.trim()
         : undefined
 
-    const requestExplanation = async (form: FormLike, force = false): Promise<void> => {
-      const key = questionFormSignature(form)
+    const requestExplanation = async (form: FormLike, index: number, force = false): Promise<void> => {
+      const key = questionCacheKey(form, index)
       if (!force && (cache.hasReady(key) || cache.isLoading(key))) return
       const attempt = cache.begin(key)
       bump()
       try {
-        const prompt = buildExplainPrompt(form, { language: languageOption() })
+        const prompt = buildExplainPrompt(form, index, { language: languageOption() })
         const result = await context.client.session.generate({
           sessionID: form.sessionID,
           prompt,
@@ -101,38 +135,58 @@ export default Plugin.define({
       }
     }
 
-    const openExplanationDialog = (form: FormLike) => {
-      const key = questionFormSignature(form)
+    const ensureExplanation = (form: FormLike, index: number) => {
+      const key = questionCacheKey(form, index)
       if (!cache.hasReady(key) && !cache.isLoading(key)) {
-        void requestExplanation(form, false)
+        void requestExplanation(form, index, false)
       }
+    }
+
+    const toggleExpanded = (form: FormLike) => {
+      const formKey = questionFormSignature(form)
+      const next = !isExpanded(formKey)
+      setExpanded(formKey, next)
+      if (next) ensureExplanation(form, selectedIndex(form))
+    }
+
+    // Switching while collapsed only changes the selection (no API call);
+    // switching while expanded shows the cached explanation or generates it.
+    const stepSelection = (form: FormLike, delta: number) => {
+      const next = stepQuestionIndex(selectedIndex(form), delta, questionCount(form))
+      setSelectedIndex(form, next)
+      if (isExpanded(questionFormSignature(form))) ensureExplanation(form, next)
+    }
+
+    const openExplanationDialog = (form: FormLike) => {
+      ensureExplanation(form, selectedIndex(form))
       context.ui.dialog.show(() => (
         <ExplainDialog
           form={form}
-          entry={() => readEntry(key)}
-          onRegenerate={() => void requestExplanation(form, true)}
+          selectedIndex={() => selectedIndex(form)}
+          onStep={(delta) => stepSelection(form, delta)}
+          entry={() => readEntry(questionCacheKey(form, selectedIndex(form)))}
+          onRegenerate={() => void requestExplanation(form, selectedIndex(form), true)}
           onClose={() => context.ui.dialog.clear()}
         />
       ))
       context.ui.dialog.set({ size: "large", centered: true })
     }
 
-    // Clean up cache/expanded state when a form is replied or cancelled
+    // Clean up cache/expanded/selection state when a form is replied or cancelled
     const cleanupForm = (formID: string) => {
+      cache.deleteForm(formID)
       const prefix = `${formID}:`
-      setExpandedByForm((prev) => {
+      const drop = (prev: Record<string, unknown>) => {
         let changed = false
-        const next: Record<string, boolean> = {}
+        const next: Record<string, unknown> = {}
         for (const [k, v] of Object.entries(prev)) {
-          if (k.startsWith(prefix)) {
-            cache.delete(k)
-            changed = true
-          } else {
-            next[k] = v
-          }
+          if (k.startsWith(prefix)) changed = true
+          else next[k] = v
         }
         return changed ? next : prev
-      })
+      }
+      setExpandedByForm((prev) => drop(prev) as Record<string, boolean>)
+      setSelectedByForm((prev) => drop(prev) as Record<string, number>)
       bump()
     }
 
@@ -147,15 +201,10 @@ export default Plugin.define({
           sessionID={sessionID}
           readEntry={readEntry}
           isExpanded={isExpanded}
-          onToggle={(form) => {
-            const key = questionFormSignature(form)
-            const next = !isExpanded(key)
-            setExpanded(key, next)
-            if (next && !cache.hasReady(key) && !cache.isLoading(key)) {
-              void requestExplanation(form, false)
-            }
-          }}
-          onRegenerate={(form) => void requestExplanation(form, true)}
+          selectedIndex={selectedIndex}
+          onToggle={toggleExpanded}
+          onStep={stepSelection}
+          onRegenerate={(form) => void requestExplanation(form, selectedIndex(form), true)}
           onOpenDialog={openExplanationDialog}
         />
       ),
@@ -175,7 +224,9 @@ function ExplainQuestionBar(props: {
   sessionID: string
   readEntry: (key: string) => ExplainEntry
   isExpanded: (key: string) => boolean
+  selectedIndex: (form: FormLike) => number
   onToggle: (form: FormLike) => void
+  onStep: (form: FormLike, delta: number) => void
   onRegenerate: (form: FormLike) => void
   onOpenDialog: (form: FormLike) => void
 }) {
@@ -186,13 +237,29 @@ function ExplainQuestionBar(props: {
     const current = form()
     return current ? questionFormSignature(current) : ""
   })
+  const count = createMemo(() => {
+    const current = form()
+    return current ? questionCount(current) : 0
+  })
+  const index = createMemo(() => {
+    const current = form()
+    return current ? props.selectedIndex(current) : 0
+  })
+  const entryKey = createMemo(() => {
+    const current = form()
+    return current ? questionCacheKey(current, index()) : ""
+  })
   const entry = createMemo(() => {
-    const key = formKey()
+    const key = entryKey()
     return key ? props.readEntry(key) : ({ status: "idle", attempt: 0 } as ExplainEntry)
   })
   const expanded = createMemo(() => {
     const key = formKey()
     return key ? props.isExpanded(key) : false
+  })
+  const selectedLabel = createMemo(() => {
+    const current = form()
+    return current ? questionSwitcherLabel(getSelectedQuestion(current, index()), 24) : ""
   })
   const syntaxStyle = createMemo(() => createMarkdownSyntaxStyle(context.theme, context.renderer))
   onCleanup(() => {
@@ -200,6 +267,7 @@ function ExplainQuestionBar(props: {
   })
 
   const maxPanelHeight = createMemo(() => Math.max(6, Math.min(16, Math.floor(context.renderer.height * 0.32))))
+  const multi = () => count() > 1
 
   return (
     <Show when={form()}>
@@ -218,17 +286,45 @@ function ExplainQuestionBar(props: {
             paddingTop={0}
             paddingBottom={0}
           >
-            <box
-              onMouseOver={() => setHovered(true)}
-              onMouseOut={() => setHovered(false)}
-              onMouseUp={() => props.onToggle(activeForm())}
-            >
-              <text
-                fg={hovered() ? context.theme.text.action.primary.hovered : context.theme.text.action.primary.base}
-                attributes={TextAttributes.BOLD}
+            <box flexDirection="row" gap={1}>
+              <box
+                onMouseOver={() => setHovered(true)}
+                onMouseOut={() => setHovered(false)}
+                onMouseUp={() => props.onToggle(activeForm())}
               >
-                {expanded() ? "✨ 收起解释" : "✨ 解释这个问题"}
-              </text>
+                <text
+                  fg={hovered() ? context.theme.text.action.primary.hovered : context.theme.text.action.primary.base}
+                  attributes={TextAttributes.BOLD}
+                >
+                  {expanded()
+                    ? multi()
+                      ? "✨ 收起这题解释"
+                      : "✨ 收起解释"
+                    : multi()
+                      ? "✨ 解释这题"
+                      : "✨ 解释这个问题"}
+                </text>
+              </box>
+              <Show when={multi()}>
+                <box flexDirection="row" gap={1}>
+                  <text
+                    fg={context.theme.text.action.primary.base}
+                    onMouseUp={() => props.onStep(activeForm(), -1)}
+                  >
+                    ‹
+                  </text>
+                  <text fg={context.theme.text.base}>{questionPositionText(index(), count())}</text>
+                  <text
+                    fg={context.theme.text.action.primary.base}
+                    onMouseUp={() => props.onStep(activeForm(), 1)}
+                  >
+                    ›
+                  </text>
+                  <Show when={selectedLabel()}>
+                    <text fg={context.theme.text.muted}>· {selectedLabel()}</text>
+                  </Show>
+                </box>
+              </Show>
             </box>
             <Show when={expanded()}>
               <box flexDirection="row" gap={2}>
@@ -253,7 +349,11 @@ function ExplainQuestionBar(props: {
           <Show when={expanded()}>
             <box paddingLeft={2} paddingRight={2} paddingBottom={1}>
               <Show when={entry().status === "loading"}>
-                <text fg={context.theme.text.muted}>正在结合当前会话上下文分析题目与各选项含义…</text>
+                <text fg={context.theme.text.muted}>
+                  {multi()
+                    ? `正在结合当前会话上下文分析第 ${questionPositionText(index(), count())} 题与各选项含义…`
+                    : "正在结合当前会话上下文分析题目与各选项含义…"}
+                </text>
               </Show>
               <Show when={entry().status === "error"}>
                 <text fg={context.theme.text.feedback.error.base}>
@@ -290,13 +390,16 @@ function ExplainQuestionBar(props: {
 
 function ExplainDialog(props: {
   form: FormLike
+  selectedIndex: () => number
+  onStep: (delta: number) => void
   entry: () => ExplainEntry
   onRegenerate: () => void
   onClose: () => void
 }) {
   const context = usePlugin()
   const theme = createMemo(() => context.theme.surface("dialog"))
-  const normalized = createMemo(() => normalizeQuestionForm(props.form))
+  const count = createMemo(() => questionCount(props.form))
+  const multi = () => count() > 1
   const maxHeight = createMemo(() => Math.max(10, Math.floor(context.renderer.height * 0.6)))
   const syntaxStyle = createMemo(() => createMarkdownSyntaxStyle(theme(), context.renderer))
   let scroll: ScrollBoxRenderable | undefined
@@ -313,10 +416,17 @@ function ExplainDialog(props: {
       { bind: "down", title: "向下滚动", run: () => scroll?.scrollBy(2) },
       { bind: "k", title: "向上滚动", run: () => scroll?.scrollBy(-2) },
       { bind: "up", title: "向上滚动", run: () => scroll?.scrollBy(-2) },
+      ...(multi()
+        ? [
+            { bind: "left", title: "上一题", run: () => props.onStep(-1) },
+            { bind: "right", title: "下一题", run: () => props.onStep(1) },
+          ]
+        : []),
     ],
   }))
 
   createEffect(() => {
+    props.selectedIndex()
     if (props.entry().status === "ready") {
       scroll?.scrollTo(0)
     }
@@ -333,9 +443,19 @@ function ExplainDialog(props: {
       gap={1}
     >
       <box flexDirection="row" justifyContent="space-between">
-        <text fg={theme().text.base} attributes={TextAttributes.BOLD}>
-          ✨ 问题解释（共 {normalized().questions.length} 题）
-        </text>
+        <box flexDirection="row" gap={1}>
+          <text fg={theme().text.base} attributes={TextAttributes.BOLD}>
+            {dialogTitle(props.form, props.selectedIndex())}
+          </text>
+          <Show when={multi()}>
+            <text fg={theme().text.action.primary.base} onMouseUp={() => props.onStep(-1)}>
+              ‹
+            </text>
+            <text fg={theme().text.action.primary.base} onMouseUp={() => props.onStep(1)}>
+              ›
+            </text>
+          </Show>
+        </box>
         <box flexDirection="row" gap={2}>
           <text fg={theme().text.muted} onMouseUp={props.onRegenerate}>
             r 重新生成
