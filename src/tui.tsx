@@ -14,9 +14,6 @@ import {
 } from "./core/index.js"
 
 const PLUGIN_ID = "opencode.explain-question"
-const COMMAND_TOGGLE_ID = "explain-question.toggle"
-const COMMAND_DIALOG_ID = "explain-question.dialog"
-const DEFAULT_BIND = "alt+q"
 
 function createMarkdownSyntaxStyle(
   theme: ReturnType<typeof usePlugin>["theme"],
@@ -120,30 +117,6 @@ export default Plugin.define({
       context.ui.dialog.set({ size: "large", centered: true })
     }
 
-    const toggleForCurrentSession = async (openInDialog = false) => {
-      const route = context.ui.router.current()
-      if (route.type !== "session") {
-        context.ui.toast.show({ message: "请先打开一个会话再使用问题解释", variant: "warning" })
-        return
-      }
-      await context.data.session.form.sync(route.sessionID).catch(() => {})
-      const form = getActiveQuestionForm(context, route.sessionID)
-      if (!form) {
-        context.ui.toast.show({ message: "当前没有待回答的问题", variant: "info" })
-        return
-      }
-      if (openInDialog) {
-        openExplanationDialog(form)
-        return
-      }
-      const key = questionFormSignature(form)
-      const next = !isExpanded(key)
-      setExpanded(key, next)
-      if (next && !cache.hasReady(key) && !cache.isLoading(key)) {
-        void requestExplanation(form, false)
-      }
-    }
-
     // Clean up cache/expanded state when a form is replied or cancelled
     const cleanupForm = (formID: string) => {
       const prefix = `${formID}:`
@@ -188,36 +161,6 @@ export default Plugin.define({
       ),
     })
 
-    const bind =
-      typeof context.options.keybind === "string" && context.options.keybind.trim()
-        ? context.options.keybind.trim()
-        : DEFAULT_BIND
-
-    context.keymap.layer(() => ({
-      mode: "global",
-      priority: 10,
-      commands: [
-        {
-          id: COMMAND_TOGGLE_ID,
-          title: "解释当前问题",
-          description: "结合会话上下文展开解释当前 Agent 提问与各个选项的含义",
-          group: "Question",
-          bind,
-          palette: true,
-          slash: { name: "explain", aliases: ["explain-question"] },
-          run: () => toggleForCurrentSession(false),
-        },
-        {
-          id: COMMAND_DIALOG_ID,
-          title: "弹窗查看问题解释",
-          description: "在独立弹窗中查看当前 Agent 提问的详细解释",
-          group: "Question",
-          palette: true,
-          run: () => toggleForCurrentSession(true),
-        },
-      ],
-    }))
-
     return () => {
       stopCreated()
       stopReplied()
@@ -256,7 +199,6 @@ function ExplainQuestionBar(props: {
     syntaxStyle().destroy()
   })
 
-  const shortcutHint = createMemo(() => context.keymap.shortcuts(COMMAND_TOGGLE_ID)[0] ?? DEFAULT_BIND)
   const maxPanelHeight = createMemo(() => Math.max(6, Math.min(16, Math.floor(context.renderer.height * 0.32))))
 
   return (
@@ -285,10 +227,7 @@ function ExplainQuestionBar(props: {
                 fg={hovered() ? context.theme.text.action.primary.hovered : context.theme.text.action.primary.base}
                 attributes={TextAttributes.BOLD}
               >
-                {expanded() ? "✨ 收起解释" : "✨ 解释这个问题"}{" "}
-                <span style={{ fg: context.theme.text.muted }}>
-                  ({shortcutHint()} · /explain)
-                </span>
+                {expanded() ? "✨ 收起解释" : "✨ 解释这个问题"}
               </text>
             </box>
             <Show when={expanded()}>

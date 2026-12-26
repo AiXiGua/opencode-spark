@@ -18,7 +18,6 @@ export default plugin.defineWindow((ctx) => {
   const Sessions = ctx.GetService("Sessions")
   const Server = ctx.GetService("Server")
   const Dialog = ctx.GetService("Dialog")
-  const Toast = ctx.GetService("Toast")
   const changed = ctx.CreateSignal()
 
   const languageOption =
@@ -419,31 +418,6 @@ export default plugin.defineWindow((ctx) => {
     },
     onDismiss: () => {
       dialogSessionId = null
-    },
-  })
-
-  // Fallback command: palette + /explain + shortcut
-  ctx.AddCommand({
-    id: "explain",
-    title: "解释当前问题",
-    description: "结合会话上下文展开解释当前 Agent 提问与各个选项的含义",
-    group: "Question",
-    bind: "alt+q",
-    slash: { name: "explain" },
-    requiresSession: true,
-    run: () => {
-      const session = Sessions.Routed()
-      if (!session?.id) {
-        Toast.Show({ title: "请先打开一个会话再使用问题解释", variant: "default" })
-        return
-      }
-      const form = activeForms[session.id]
-      if (!form) {
-        syncSessionForm(session.id)
-        Toast.Show({ title: "当前没有待回答的问题", variant: "default" })
-        return
-      }
-      toggleInline(form)
     },
   })
 })

@@ -8,10 +8,7 @@
 - **结合上下文，不污染会话**：调用 OpenCode v2 的 `POST /api/session/:sessionID/generate` 瞬时生成接口，自动携带当前会话完整上下文，但不向会话历史写入任何额外消息，并明确禁止工具调用避免空回复。
 - **按问题缓存，支持重试与重新生成**：同一道题展开/收起直接复用缓存；生成失败不会错误缓存，可一键重试；也可以手动点击「重新生成」。
 - **长解释支持弹窗阅读**：解释内容较长时，可点击「弹窗查看」在独立大弹窗中舒适阅读。
-- **多种触发方式**：
-  - 点击问题框上方的 `✨ 解释这个问题` / 魔法棒按钮
-  - 快捷键 `Alt+Q`（可在插件 options 中通过 `keybind` 自定义）
-  - 命令面板搜索「解释当前问题」或输入斜杠命令 `/explain`
+- **触发方式**：点击问题框上方的 `✨ 解释这个问题`（桌面端为魔法棒图标 + `解释这个问题`）即可展开或收起解释。
 
 ## 安装方式
 
@@ -75,8 +72,7 @@ opencode plugin add github:AiXiGua/opencode-explain-question
     {
       "package": "github:AiXiGua/opencode-explain-question",
       "options": {
-        "language": "简体中文",
-        "keybind": "alt+q"
+        "language": "简体中文"
       }
     }
   ]
@@ -84,7 +80,6 @@ opencode plugin add github:AiXiGua/opencode-explain-question
 ```
 
 - `language`（可选）：指定解释回复的语言，默认使用简体中文（若会话主要为其他语言则跟随会话语言）。
-- `keybind`（可选，TUI）：自定义触发快捷键，默认为 `alt+q`。
 
 ## 开发与测试
 
