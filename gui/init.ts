@@ -17,6 +17,7 @@ import {
   type GuiExplainEntry,
   type GuiForm,
 } from "./core"
+import { buildTitlePrompt, decideTitleApply, sanitizeGeneratedTitle } from "./title"
 
 const DIALOG_ID = "explain-dialog"
 
@@ -24,6 +25,7 @@ export default plugin.defineWindow((ctx) => {
   const Sessions = ctx.GetService("Sessions")
   const Server = ctx.GetService("Server")
   const Dialog = ctx.GetService("Dialog")
+  const Toast = ctx.GetService("Toast")
   const changed = ctx.CreateSignal()
 
   const languageOption =
@@ -525,6 +527,103 @@ export default plugin.defineWindow((ctx) => {
     },
     onDismiss: () => {
       dialogSessionId = null
+    },
+  })
+
+  // ---- Session title regeneration (session.header wand icon) ----
+  // One in-flight request per session, bound to the session that started it.
+  const titleJobs: Record<string, boolean> = {}
+
+  function sessionPath(sessionId: string): string {
+    return `/api/session/${Server.EncodeUri(sessionId)}`
+  }
+
+  function readSessionTitle(json: unknown): string | undefined {
+    if (!json || typeof json !== "object") return undefined
+    const record = json as Record<string, unknown>
+    const info =
+      record.data && typeof record.data === "object" ? (record.data as Record<string, unknown>) : record
+    return typeof info.title === "string" ? info.title : undefined
+  }
+
+  async function fetchSessionTitle(sessionId: string): Promise<string | undefined> {
+    const res = await Server.RequestAsync("GET", sessionPath(sessionId))
+    if (!res.ok) throw new Error(res.error && res.error.trim() ? res.error.trim() : `读取会话失败（HTTP ${res.status}）`)
+    return readSessionTitle(res.json)
+  }
+
+  function regenerateTitle(sessionId: string) {
+    if (!sessionId || titleJobs[sessionId]) return
+    if (!Server.IsLive()) {
+      Toast.Show({ title: "重新生成标题失败", description: "当前未连接到 OpenCode 服务，已保留原标题。", variant: "error" })
+      return
+    }
+    titleJobs[sessionId] = true
+    changed.Fire()
+    task.spawn(async () => {
+      try {
+        const titleAtStart = await fetchSessionTitle(sessionId)
+        const res = await Server.RequestAsync("POST", `${sessionPath(sessionId)}/generate`, {
+          prompt: buildTitlePrompt({ language: languageOption, currentTitle: titleAtStart }),
+        })
+        if (!res.ok) {
+          const msg = res.error && res.error.trim() ? res.error.trim() : `HTTP ${res.status}`
+          Toast.Show({ title: "重新生成标题失败", description: `${msg}，已保留原标题。`, variant: "error" })
+          return
+        }
+        const generated = sanitizeGeneratedTitle(extractGenerateText(res.json))
+        if (!generated) {
+          Toast.Show({ title: "重新生成标题失败", description: "模型返回了空内容，已保留原标题。", variant: "error" })
+          return
+        }
+        // Re-read right before writing so a manual rename during generation is not overwritten.
+        const titleNow = await fetchSessionTitle(sessionId)
+        const decision = decideTitleApply(titleAtStart, titleNow, generated)
+        if (decision === "renamed") {
+          Toast.Info("标题未更改", "生成期间标题已被修改，已保留修改后的标题。")
+          return
+        }
+        if (decision === "unchanged") {
+          Toast.Info("标题没有变化", generated)
+          return
+        }
+        const patch = await Server.RequestAsync("PATCH", sessionPath(sessionId), { title: generated })
+        if (!patch.ok) {
+          const msg = patch.error && patch.error.trim() ? patch.error.trim() : `HTTP ${patch.status}`
+          Toast.Show({ title: "更新标题失败", description: `${msg}，已保留原标题。`, variant: "error" })
+          return
+        }
+        Toast.Success("标题已更新", generated)
+      } catch (cause) {
+        const msg = cause instanceof Error && cause.message ? cause.message : String(cause)
+        Toast.Show({ title: "重新生成标题失败", description: `${msg}，已保留原标题。`, variant: "error" })
+      } finally {
+        delete titleJobs[sessionId]
+        changed.Fire()
+      }
+    })
+  }
+
+  ctx.AddSlot({
+    id: "title-regenerate",
+    at: "session.header",
+    render: (view, props) => {
+      const sessionId = props.sessionId
+      if (!sessionId) return null
+      const busy = titleJobs[sessionId] === true
+      const ver = changed.Version()
+      return view.Memo(`title-regenerate-${sessionId}`, `${ver}:${busy}:${props.compact === true}`, () =>
+        busy
+          ? ui.row({ align: "center", px: 4, help: "正在生成标题…" }, [ui.loader({ w: 14, h: 14 })])
+          : ui.button({
+              icon: "wand",
+              variant: "ghost",
+              size: "small",
+              help: "重新生成标题",
+              label: "重新生成标题",
+              onPress: view.Handler(() => regenerateTitle(sessionId)),
+            }),
+      )
     },
   })
 })

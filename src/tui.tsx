@@ -3,6 +3,9 @@ import { SyntaxStyle, TextAttributes, type ScrollBoxRenderable } from "@opentui/
 import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js"
 import {
   buildExplainPrompt,
+  buildTitlePrompt,
+  decideTitleApply,
+  sanitizeGeneratedTitle,
   clampQuestionIndex,
   ExplainCache,
   extractGenerateText,
@@ -194,6 +197,62 @@ export default Plugin.define({
     const stopReplied = context.data.on("form.replied", (event) => cleanupForm(event.data.id))
     const stopCancelled = context.data.on("form.cancelled", (event) => cleanupForm(event.data.id))
 
+    // Session title regeneration: one in-flight request per session, bound to the session that started it.
+    const titleJobs = new Set<string>()
+    const [titleRevision, setTitleRevision] = createSignal(0)
+    const bumpTitle = () => setTitleRevision((v) => v + 1)
+    const isTitleGenerating = (sessionID: string) => {
+      titleRevision()
+      return titleJobs.has(sessionID)
+    }
+    const notifyTitle = (sessionID: string, variant: "success" | "error" | "info", message: string) => {
+      context.ui.toast.show({ title: "重新生成标题", message, variant, sessionID })
+    }
+
+    const regenerateTitle = async (sessionID: string): Promise<void> => {
+      if (!sessionID || titleJobs.has(sessionID)) return
+      titleJobs.add(sessionID)
+      bumpTitle()
+      try {
+        const before = await context.client.session.get({ sessionID })
+        const titleAtStart = before.title
+        const result = await context.client.session.generate({
+          sessionID,
+          prompt: buildTitlePrompt({ language: languageOption(), currentTitle: titleAtStart }),
+        })
+        const generated = sanitizeGeneratedTitle(extractGenerateText(result))
+        if (!generated) {
+          notifyTitle(sessionID, "error", "模型返回了空内容，已保留原标题。")
+          return
+        }
+        // Re-read right before writing so a manual rename during generation is not overwritten.
+        const latest = await context.client.session.get({ sessionID })
+        const decision = decideTitleApply(titleAtStart, latest.title, generated)
+        if (decision === "renamed") {
+          notifyTitle(sessionID, "info", "生成期间标题已被修改，已保留修改后的标题。")
+          return
+        }
+        if (decision === "unchanged") {
+          notifyTitle(sessionID, "info", `标题没有变化：${generated}`)
+          return
+        }
+        await context.client.session.update({ sessionID, title: generated })
+        notifyTitle(sessionID, "success", `新标题：${generated}`)
+      } catch (cause) {
+        notifyTitle(sessionID, "error", `生成标题失败，已保留原标题：${formatErrorMessage(cause)}`)
+      } finally {
+        titleJobs.delete(sessionID)
+        bumpTitle()
+      }
+    }
+
+    const stopTitleSlot = context.ui.slot({
+      append: "sidebar.content",
+      render: ({ sessionID }) => (
+        <TitleRegenerateEntry sessionID={sessionID} generating={isTitleGenerating} onPress={regenerateTitle} />
+      ),
+    })
+
     const stopTopSlot = context.ui.slot({
       append: "session.composer.top",
       render: ({ sessionID }) => (
@@ -215,6 +274,8 @@ export default Plugin.define({
       stopReplied()
       stopCancelled()
       stopTopSlot()
+      stopTitleSlot()
+      titleJobs.clear()
       cache.clear()
     }
   },
@@ -497,6 +558,39 @@ function ExplainDialog(props: {
           </scrollbox>
         )}
       </Show>
+    </box>
+  )
+}
+
+function TitleRegenerateEntry(props: {
+  sessionID: string
+  generating: (sessionID: string) => boolean
+  onPress: (sessionID: string) => Promise<void>
+}) {
+  const context = usePlugin()
+  const [hovered, setHovered] = createSignal(false)
+  const busy = () => props.generating(props.sessionID)
+  return (
+    <box
+      flexDirection="row"
+      gap={1}
+      onMouseOver={() => setHovered(true)}
+      onMouseOut={() => setHovered(false)}
+      onMouseUp={() => {
+        if (!busy()) void props.onPress(props.sessionID)
+      }}
+    >
+      <text
+        fg={
+          busy()
+            ? context.theme.text.muted
+            : hovered()
+              ? context.theme.text.action.primary.hovered
+              : context.theme.text.action.primary.base
+        }
+      >
+        {busy() ? "✨ 正在生成标题…" : "✨"}
+      </text>
     </box>
   )
 }
