@@ -817,14 +817,47 @@ export default plugin.defineWindow((ctx) => {
     })
   }
 
-  // Contract 1.22 renders the preview only. Accept explicitly from the toolbar.
-  function acceptSuggestion(item: NonNullable<typeof ghost>) {
-    if (ghost !== item) return
+  function acceptSuggestion(item: NonNullable<typeof ghost>, keyboard = false): boolean {
+    if (ghost !== item) return false
     const valid = eligible(item)
     cancelSuggestion()
-    if (!valid) return
+    if (!valid) return false
     Composer.InsertText(item.text)
-    if (!Composer.Focused()) Composer.Focus()
+    if (!keyboard && !Composer.Focused()) Composer.Focus()
+    return true
+  }
+
+  function canAcceptTab() {
+    // The host caches enabled predicates. Track changes to our window-local preview too.
+    changed.Version()
+    // In 1.22 Quotable excludes shell mode, where the host hides ghost text.
+    return !!ghost &&
+      Composer.Focused() &&
+      Composer.Quotable() &&
+      !Composer.Picker() &&
+      !Dialog.AnyOpen() &&
+      !Sessions.Get(ghost.id)?.busy &&
+      eligible(ghost)
+  }
+
+  if (
+    supportsGhost &&
+    typeof Composer.Quotable === "function" &&
+    typeof Composer.Picker === "function" &&
+    typeof Dialog.AnyOpen === "function" &&
+    typeof ctx.AddCommand === "function"
+  ) {
+    ctx.AddCommand({
+      id: "accept-suggestion",
+      title: "采纳下一条提示词建议",
+      bind: "tab",
+      editable: true,
+      hidden: true,
+      requiresSession: true,
+      enabled: canAcceptTab,
+      // Decline synchronously so the host can continue normal Tab handling.
+      run: () => !!ghost && canAcceptTab() && acceptSuggestion(ghost, true),
+    })
   }
 
   function composerComposing(): boolean {
