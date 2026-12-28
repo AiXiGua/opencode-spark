@@ -372,6 +372,7 @@ export default Plugin.define({
     }
 
     const autoSuggest = async (sessionID: string): Promise<void> => {
+      if (context.options.autoSuggest === false) return
       try {
         if (sessionID !== routedSession() || hasPendingQuestion(sessionID)) return
         if (context.data.session.status(sessionID) !== "idle") return

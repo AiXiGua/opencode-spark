@@ -61,3 +61,33 @@ test("TUI idle handler scopes the live selection to its session and cancels fall
   await cleanup?.()
   expect(listeners.size).toBe(0)
 })
+
+test("autoSuggest false skips both TUI idle events before syncing messages", async () => {
+  const listeners = new Map<string, Function>()
+  const slots: string[] = []
+  let syncs = 0
+  const cleanup = await tuiPlugin.setup({
+    options: { autoSuggest: false },
+    client: {},
+    data: {
+      on(name: string, listener: Function) {
+        listeners.set(name, listener)
+        return () => listeners.delete(name)
+      },
+      session: {
+        family: () => [], form: { list: () => [] }, status: () => "idle",
+        message: { sync: async () => { syncs++ }, list: () => [] },
+      },
+    },
+    ui: {
+      slot: ({ append }: { append: string }) => { slots.push(append); return () => {} },
+      router: { current: () => ({ type: "session", sessionID: "s" }) },
+    },
+  } as unknown as Parameters<typeof tuiPlugin.setup>[0])
+  for (const name of ["session.idle", "session.status"]) {
+    listeners.get(name)!({ data: { sessionID: "s", status: "idle" } })
+  }
+  expect(syncs).toBe(0)
+  expect(slots).toContain("prompt.footer")
+  await cleanup?.()
+})
