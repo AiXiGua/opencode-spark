@@ -21,7 +21,6 @@ import { decideTitleApply, sanitizeGeneratedTitle } from "./title"
 import { generateTitleText, type TitleApi } from "./title-generate"
 import {
   alreadySuggested,
-  canApplySuggestion,
   canAutoSuggest,
   generateSuggestion,
   NoSuggestionModelError,
@@ -108,6 +107,7 @@ export default plugin.defineWindow((ctx) => {
           const prevId = prev ? prev.id : null
           const nextId = form ? form.id : null
           activeForms[sessionId] = form
+          if (form && sessionId === routedSessionId()) cancelSuggestion()
           if (prev && prevId !== nextId) {
             dropFormState(prev)
           }
@@ -239,6 +239,7 @@ export default plugin.defineWindow((ctx) => {
       const prev = activeForms[form.sessionID]
       if (prev && prev.id !== form.id) dropFormState(prev)
       activeForms[form.sessionID] = form
+      if (form.sessionID === routedSessionId()) cancelSuggestion()
       fetchedSessions[form.sessionID] = true
       changed.Fire()
       return
@@ -667,7 +668,7 @@ export default plugin.defineWindow((ctx) => {
     },
   })
 
-  // ---- Next-prompt suggestion (auto-fill + composer.toolbar wand) ----
+  // ---- Next-prompt suggestion (ghost text + composer.toolbar wand) ----
   const Composer = ctx.GetService("Composer")
 
   // ---- Wand: optimize the user's draft prompt ----
@@ -679,7 +680,7 @@ export default plugin.defineWindow((ctx) => {
 
   function optimizeDraft(sessionId: string | undefined) {
     const key = wandKey(sessionId)
-    if (optimizing[key] || (sessionId && suggesting[sessionId])) return
+    if (optimizing[key] || pending?.id === key) return
     if (!Server.IsLive()) {
       Toast.Show({ title: "优化提示词失败", description: "当前未连接到 OpenCode 服务，已保留输入框原有内容。", variant: "error" })
       return
@@ -720,7 +721,6 @@ export default plugin.defineWindow((ctx) => {
         }
         Composer.SetText(result.text)
         // The optimized text is the user's own prompt: the next click optimizes it again, not "换一句".
-        if (sessionId) delete lastSuggestion[sessionId]
         Composer.Focus()
       } catch (cause) {
         const msg =
@@ -736,15 +736,14 @@ export default plugin.defineWindow((ctx) => {
   }
 
   function onWandPress(sessionId: string | undefined) {
-    const mode = decideWandMode(Composer.Text(), sessionId ? lastSuggestion[sessionId] : undefined)
+    if (sessionId !== routedSessionId()) return
+    const mode = decideWandMode(Composer.Text(), undefined)
     if (mode === "optimize") {
       optimizeDraft(sessionId)
       return
     }
     if (sessionId) manualSuggest(sessionId)
   }
-
-  Composer.TextChanged.Connect(() => changed.Fire())
 
   ctx.AddSlot({
     id: "suggest-prompt-draft",
@@ -773,20 +772,52 @@ export default plugin.defineWindow((ctx) => {
   })
   // Latest reply key already auto-suggested per session
   const suggestedReply: Record<string, string> = {}
-  // Last suggestion filled into the composer per session (auto or manual)
-  const lastSuggestion: Record<string, string> = {}
-  // Sessions with a suggestion request in flight
-  const suggesting: Record<string, boolean> = {}
-  // Sessions whose auto check is scheduled/running
-  const autoChecking: Record<string, boolean> = {}
+  const supportsGhost =
+    typeof Composer.SetGhostText === "function" &&
+    typeof Composer.ClearGhostText === "function" &&
+    typeof Composer.Focused === "function" &&
+    typeof Composer.InsertText === "function" &&
+    typeof Composer.IsEmpty === "function" &&
+    typeof Composer.Composing === "function"
+  type Target = { id: string; version: number }
+  let pending: Target | undefined
+  let ghost: (Target & { text: string }) | undefined
+  let scheduled: Target | undefined
+  let disposed = false
 
-  function composerEmpty(): boolean {
-    try {
-      if (typeof Composer.IsEmpty === "function") return Composer.IsEmpty()
-    } catch {
-      // fall through to text check
+  // Invalidate even when the user edits then erases, or switches away and back.
+  function cancelSuggestion() {
+    scheduled = undefined
+    pending = undefined
+    if (ghost) {
+      ghost = undefined
+      Composer.ClearGhostText()
     }
-    return Composer.Text().trim().length === 0
+    changed.Fire()
+  }
+
+  function eligible(target: Target) {
+    if (disposed || !supportsGhost || !Server.IsLive()) return false
+    const session = Sessions.Get(target.id)
+    if (!session || session.messagesVersion !== target.version || !Composer.Active()) return false
+    return canAutoSuggest({
+      status: session.status,
+      busy: session.busy,
+      hasPendingQuestion: Boolean(activeForms[target.id]),
+      composerEmpty: Composer.IsEmpty() && Composer.Text() === "",
+      composing: Composer.Composing(),
+      isRouted: routedSessionId() === target.id,
+    })
+  }
+
+  // Contract 1.22 renders the preview only. Accept explicitly from the toolbar.
+  function acceptSuggestion(item: NonNullable<typeof ghost>) {
+    if (ghost !== item) return
+    const valid = eligible(item)
+    cancelSuggestion()
+    if (!valid) return
+    Composer.InsertText(item.text)
+    if (!Composer.Focused()) Composer.Focus()
   }
 
   function composerComposing(): boolean {
@@ -794,14 +825,6 @@ export default plugin.defineWindow((ctx) => {
       return typeof Composer.Composing === "function" ? Composer.Composing() : false
     } catch {
       return false
-    }
-  }
-
-  function composerActive(): boolean {
-    try {
-      return typeof Composer.Active === "function" ? Composer.Active() : true
-    } catch {
-      return true
     }
   }
 
@@ -815,122 +838,99 @@ export default plugin.defineWindow((ctx) => {
     return "生成建议提示词失败：" + msg
   }
 
-  async function runSuggestion(sessionId: string, previousSuggestion?: string) {
-    return generateSuggestion(titleApi, sessionId, { language: languageOption, previousSuggestion })
-  }
-
-  function scheduleAutoSuggest(sessionId: string | undefined) {
-    if (!sessionId || autoChecking[sessionId]) return
-    autoChecking[sessionId] = true
+  function scheduleAutoSuggest(id: string) {
+    if (!supportsGhost || scheduled || pending || ghost || disposed) return
+    const session = Sessions.Get(id)
+    if (!session || !session.messages) return
+    const target = { id, version: session.messagesVersion }
+    scheduled = target
     task.spawn(async () => {
       try {
         await new Promise<void>((resolve) => setTimeout(() => resolve(), 600))
-        await autoSuggest(sessionId)
+        if (scheduled !== target || !eligible(target)) return
+        const summary = summarizeConversation(await getJson(sessionPath(id) + "/context"))
+        if (scheduled !== target || !eligible(target) || !summary.hasUser || !summary.hasAssistant) return
+        const replyKey = summary.latestAssistantID ?? String(target.version)
+        if (alreadySuggested(suggestedReply[id], replyKey)) return
+        suggestedReply[id] = replyKey
+        startSuggestion(target, false)
       } catch {
         // Background suggestion failures are silent.
       } finally {
-        delete autoChecking[sessionId]
+        if (scheduled === target) scheduled = undefined
       }
     })
   }
 
-  async function autoSuggest(sessionId: string) {
-    const session = Sessions.Get(sessionId)
-    if (!session || !Server.IsLive() || !composerActive()) return
-    const eligible = () =>
-      canAutoSuggest({
-        status: session.status,
-        busy: session.busy,
-        hasPendingQuestion: session.status === "waiting-question" || Boolean(activeForms[sessionId]),
-        composerEmpty: composerEmpty(),
-        composing: composerComposing(),
-        isRouted: routedSessionId() === sessionId,
-      })
-    if (!eligible() || suggesting[sessionId]) return
-    if (session.messages === 0) return
-
-    const summary = summarizeConversation(await getJson(sessionPath(sessionId) + "/context"))
-    if (!summary.hasUser || !summary.hasAssistant) return
-    const replyKey = summary.latestAssistantID ?? String(session.messagesVersion)
-    if (alreadySuggested(suggestedReply[sessionId], replyKey)) return
-    if (!eligible()) return
-
-    // Mark before generating so the same reply is not retried repeatedly.
-    suggestedReply[sessionId] = replyKey
-    suggesting[sessionId] = true
-    changed.Fire()
-    try {
-      const result = await runSuggestion(sessionId)
-      if (!result.text) return
-      const latest = Sessions.Get(sessionId)
-      const stillIdle =
-        latest !== null &&
-        (latest.status !== undefined ? latest.status === "idle" : !latest.busy) &&
-        latest.status !== "waiting-question" &&
-        !activeForms[sessionId]
-      if (
-        !stillIdle ||
-        !canApplySuggestion({
-          startedSessionID: sessionId,
-          routedSessionID: routedSessionId(),
-          composerEmpty: composerEmpty(),
-          composing: composerComposing(),
-        })
-      ) {
-        return
-      }
-      Composer.SetText(result.text)
-      lastSuggestion[sessionId] = result.text
-    } finally {
-      delete suggesting[sessionId]
-      changed.Fire()
-    }
-  }
-
-  function manualSuggest(sessionId: string) {
-    if (!sessionId || suggesting[sessionId]) return
-    if (!Server.IsLive()) {
-      Toast.Show({ title: "猜一句提示词失败", description: "当前未连接到 OpenCode 服务。", variant: "error" })
+  function manualSuggest(id: string) {
+    if (pending || disposed) return
+    if (!supportsGhost) {
+      Toast.Info("无法预览建议", "请使用支持 Ghost Text 的 OpenCode Desktop v2.6.7 或更高版本。")
       return
     }
-    const current = Composer.Text().trim()
-    const previous = current && current === lastSuggestion[sessionId] ? current : undefined
-    suggesting[sessionId] = true
+    const session = Sessions.Get(id)
+    if (!session) return
+    const target = { id, version: session.messagesVersion }
+    if (!eligible(target)) {
+      Toast.Info("暂时无法生成建议", "请确认服务已连接、会话空闲且输入框为空。")
+      return
+    }
+    const previous = ghost?.id === id ? ghost.text : undefined
+    cancelSuggestion()
+    startSuggestion(target, true, previous)
+  }
+
+  function startSuggestion(target: Target, manual: boolean, previousSuggestion?: string) {
+    pending = target
     changed.Fire()
     task.spawn(async () => {
+      if (pending !== target) return
       try {
-        const result = await runSuggestion(sessionId, previous)
+        if (!eligible(target)) return
+        const result = await generateSuggestion(titleApi, target.id, { language: languageOption, previousSuggestion })
+        if (pending !== target || !eligible(target)) return
         if (!result.summary.hasUser) {
-          Toast.Info("还没有对话内容", "先和 Agent 对话一轮后，再猜下一句提示词。")
+          if (manual) Toast.Info("还没有对话内容", "先和 Agent 对话一轮后，再猜下一句提示词。")
           return
         }
         if (!result.text) {
-          Toast.Show({ title: "猜一句提示词失败", description: "模型返回了空内容，已保留输入框原有内容。", variant: "error" })
+          if (manual) Toast.Info("猜一句提示词失败", "模型返回了空内容。")
           return
         }
-        if (routedSessionId() !== sessionId) {
-          Toast.Info("建议提示词未填入", "生成期间已切换到其他会话，输入框保持不变。")
-          return
-        }
-        Composer.SetText(result.text)
-        lastSuggestion[sessionId] = result.text
-        Composer.Focus()
+        Composer.SetGhostText(result.text, { kind: "suggestion" })
+        ghost = { ...target, text: result.text }
+        suggestedReply[target.id] = result.summary.latestAssistantID ?? String(target.version)
       } catch (cause) {
-        Toast.Show({ title: "猜一句提示词失败", description: suggestionErrorText(cause) + " 已保留输入框原有内容。", variant: "error" })
+        if (manual && pending === target) {
+          Toast.Show({ title: "猜一句提示词失败", description: suggestionErrorText(cause), variant: "error" })
+        }
       } finally {
-        delete suggesting[sessionId]
-        changed.Fire()
+        if (pending === target) {
+          pending = undefined
+          changed.Fire()
+        }
       }
     })
   }
 
+  Composer.TextChanged.Connect(() => cancelSuggestion())
+  Composer.Submitted?.Connect(() => cancelSuggestion())
+  ctx.Disposing.Connect(() => {
+    disposed = true
+    cancelSuggestion()
+  })
+  Server.Connected.Connect((connected) => {
+    if (!connected) cancelSuggestion()
+  })
   Sessions.Changed.Connect((session) => {
-    if (!session?.id) return
-    if (session.id !== routedSessionId()) return
+    if (!session?.id || session.id !== routedSessionId()) return
+    const target = ghost ?? pending ?? scheduled
+    if (target && !eligible(target)) cancelSuggestion()
     if (session.status === "idle" || (session.status === undefined && !session.busy)) scheduleAutoSuggest(session.id)
   })
 
   Sessions.RoutedChanged.Connect((session) => {
+    cancelSuggestion()
     if (session?.id) scheduleAutoSuggest(session.id)
   })
 
@@ -940,22 +940,38 @@ export default plugin.defineWindow((ctx) => {
     render: (view, props) => {
       const sessionId = props.sessionId
       if (!sessionId) return null
-      const busy = suggesting[sessionId] === true || optimizing[wandKey(sessionId)] === true
+      const busy = pending?.id === sessionId || optimizing[wandKey(sessionId)] === true
       const ver = changed.Version()
-      const mode = decideWandMode(Composer.Text(), lastSuggestion[sessionId])
+      const item = ghost?.id === sessionId ? ghost : undefined
+      const mode = item ? "regenerate" : decideWandMode(Composer.Text(), undefined)
       const tip = wandTooltip(mode)
-      return view.Memo("suggest-prompt-" + sessionId, ver + ":" + busy + ":" + mode, () =>
-        busy
-          ? ui.row({ align: "center", px: 4, help: mode === "optimize" ? "正在优化提示词…" : "正在猜下一句提示词…" }, [ui.loader({ w: 14, h: 14 })])
-          : ui.button({
-              icon: "wand",
-              variant: "ghost",
-              size: "small",
-              help: tip,
-              label: tip,
-              onPress: view.Handler(() => onWandPress(sessionId)),
+      return view.Memo("suggest-prompt-" + sessionId, ver + ":" + busy + ":" + mode, () => {
+        if (busy) {
+          return ui.row({ align: "center", px: 4, help: mode === "optimize" ? "正在优化提示词…" : "正在猜下一句提示词…" }, [ui.loader({ w: 14, h: 14 })])
+        }
+        const wand = ui.button({
+          icon: "wand",
+          variant: "ghost",
+          size: "small",
+          help: tip,
+          label: tip,
+          onPress: view.Handler(() => onWandPress(sessionId)),
+        })
+        if (!item) return wand
+        return ui.row({ align: "center" }, [
+          ui.button({
+            text: "采纳", size: "small", variant: "ghost", help: "填入建议，编辑后可发送",
+            onPress: view.Handler(() => acceptSuggestion(item)),
+          }),
+          ui.button({
+            text: "忽略", size: "small", variant: "ghost", help: "忽略这条建议",
+            onPress: view.Handler(() => {
+              if (ghost === item) cancelSuggestion()
             }),
-      )
+          }),
+          wand,
+        ])
+      })
     },
   })
 

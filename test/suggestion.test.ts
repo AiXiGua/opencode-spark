@@ -216,11 +216,11 @@ describe("generateSuggestion", () => {
 })
 
 describe("suggestion wiring", () => {
-  test("desktop auto-fills composer with guards and adds toolbar wand", () => {
+  test("desktop previews suggestions with guards and adds toolbar wand", () => {
     const text = read("gui/init.ts")
     expect(text).toContain('at: "composer.toolbar"')
-    expect(text).toContain("Composer.SetText(")
-    expect(text).toContain("canApplySuggestion(")
+    expect(text).toContain("Composer.SetGhostText(")
+    expect(text).toContain("Composer.ClearGhostText(")
     expect(text).toContain("Composer.Focus()")
     expect(text).toContain("猜一句提示词")
   })
