@@ -3,6 +3,7 @@ import {
   planTitleModels,
   readSessionInfo,
   unwrapData,
+  type ModelRefLike,
   type TitleApi,
   type TitleModelCandidate,
 } from "./title-generate.js"
@@ -35,19 +36,14 @@ export function buildSuggestionPrompt(transcript: string, options: SuggestionPro
     "Predict the next message the USER is most likely to send to the coding agent in this conversation.",
     "Write it from the user's first-person perspective, as a short, specific instruction or question the user would type next, for example: 帮我补一下单元测试 / 提交当前改动并推送 / 把刚才报错的地方修一下.",
     "Base it on what the agent just did or asked, and on what remains to be done.",
-    "IMPORTANT: Do NOT call any tools and do NOT take any actions. Use only the conversation below.",
-    "重要要求：请勿调用任何工具，也不要执行任何操作，只根据下面的对话内容预测。",
+    "IMPORTANT: Do NOT call any tools and do NOT take any actions. Use only this conversation.",
+    "重要要求：请勿调用任何工具，也不要执行任何操作，只根据当前对话内容预测。",
     "Do not answer the agent as if you were the agent, and do not continue the agent's work yourself.",
     "Output exactly one line: the prompt itself. No quotes, no prefixes such as \"建议：\" or \"Prompt:\", no Markdown, no explanation.",
     "Keep it short, usually under 40 Chinese characters or 20 English words.",
     languageHint,
     ...(previous ? ["", "Previous suggestion: " + previous, "Propose a different next prompt from the previous suggestion."] : []),
-    "",
-    "Here is the conversation so far:",
-    "",
-    "<conversation>",
-    transcript,
-    "</conversation>",
+    ...(transcript ? ["", "Here is the conversation so far:", "", "<conversation>", transcript, "</conversation>"] : []),
     "",
     "Reply with only the user's next prompt.",
   ].join("\n")
@@ -165,6 +161,7 @@ export function summarizeConversation(context: unknown): ConversationSummary {
 
 export interface SuggestionResult {
   readonly text: string | null
+  readonly stale?: boolean
   readonly model?: TitleModelCandidate
   readonly summary: ConversationSummary
 }
@@ -177,60 +174,88 @@ async function optional<T>(promise: Promise<T>): Promise<T | undefined> {
   }
 }
 
-/**
- * Generates a next-prompt suggestion using the same model order and fallback as title generation.
- * Never changes the session model. Throws NoSuggestionModelError when no model is available.
- */
+export function sameSuggestionModel(a?: ModelRefLike, b?: ModelRefLike): boolean {
+  return a?.providerID === b?.providerID && a?.id === b?.id && a?.variant === b?.variant
+}
+
+function recentModel(context: unknown): ModelRefLike | undefined {
+  const messages = list(context)
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = record(messages[i])
+    if (message?.type !== "assistant" && message?.type !== "model-switched") continue
+    const model = readSessionInfo(message).model
+    if (model) return model
+  }
+}
+
+interface SuggestionOptions extends SuggestionPromptOptions {
+  readonly selectedModel?: ModelRefLike
+  readonly isCurrent?: () => boolean
+}
+
 export async function generateSuggestion(
   api: TitleApi,
   sessionID: string,
-  options: SuggestionPromptOptions = {},
+  options: SuggestionOptions = {},
 ): Promise<SuggestionResult> {
   const session = readSessionInfo(await api.getSession(sessionID))
-  const directory = session.directory
   const context = await optional(api.getContext(sessionID))
   const summary = summarizeConversation(context)
-  if (!summary.hasUser) return { text: null, summary }
+  const empty = { text: null, summary }
+  const current = () => options.isCurrent?.() !== false
+  if (!summary.hasUser || !current()) return empty
 
-  const models = await optional(api.listModels(directory))
-  let candidates: TitleModelCandidate[] = []
+  const recent = recentModel(context)
+  const preferred = options.selectedModel ?? session.model ?? recent
+  const models = await optional(api.listModels(session.directory))
+  const candidates: TitleModelCandidate[] = []
   if (models !== undefined) {
     const [defaultModel, titleAgent] = await Promise.all([
-      optional(api.defaultModel(directory)),
-      optional(api.getAgent("title", directory)),
+      optional(api.defaultModel(session.directory)),
+      optional(api.getAgent("title", session.directory)),
     ])
-    candidates = planTitleModels({ models, defaultModel, titleAgent, sessionModel: session.model })
-    if (candidates.length === 0) throw new NoSuggestionModelError()
-  }
-
-  const prompt = buildSuggestionPrompt(summary.transcript, options)
-  if (models === undefined) {
-    // Cannot inspect models: fall back to session-context generation.
-    const text = sanitizeSuggestion(extractText(await api.generateInSession(sessionID, prompt)))
-    return { text, summary }
+    const available = planTitleModels({ models, defaultModel, titleAgent, sessionModel: session.model ?? preferred })
+    // Preserve the selected variant even if a title/small model has the same id.
+    for (const ref of [options.selectedModel, session.model, recent, ...available]) {
+      if (!ref) continue
+      const matches = (item: ModelRefLike) => item.providerID === ref.providerID && item.id === ref.id
+      if (!available.some(matches) || candidates.some(matches)) continue
+      candidates.push({ source: "session", ...ref })
+      if (candidates.length === MAX_ATTEMPTS) break
+    }
+    if (!candidates.length) throw new NoSuggestionModelError()
+  } else if (preferred) {
+    candidates.push({ ...preferred, source: "session" })
   }
 
   let lastError: unknown
   let sawResponse = false
-  for (const candidate of candidates.slice(0, MAX_ATTEMPTS)) {
+  // With no catalog and no known model, let the host resolve the session once.
+  for (const candidate of candidates.length ? candidates : [undefined]) {
+    if (!current()) return empty
+    const model = candidate && {
+      providerID: candidate.providerID,
+      id: candidate.id,
+      ...(candidate.variant ? { variant: candidate.variant } : {}),
+    }
+    let result: unknown
     try {
-      const result = await api.generateText({
-        prompt,
-        model: {
-          providerID: candidate.providerID,
-          id: candidate.id,
-          ...(candidate.variant ? { variant: candidate.variant } : {}),
-        },
-      })
+      // session.generate already supplies the native transcript and cannot override the model.
+      result = sameSuggestionModel(model, session.model)
+        ? await api.generateInSession(sessionID, buildSuggestionPrompt("", options))
+        : await api.generateText({ model, prompt: buildSuggestionPrompt(summary.transcript, options) })
       sawResponse = true
-      const text = sanitizeSuggestion(extractText(result))
-      if (text && text !== options.previousSuggestion?.trim()) return { text, model: candidate, summary }
     } catch (cause) {
       lastError = cause
     }
+    if (!current()) return empty
+    const latest = readSessionInfo(await api.getSession(sessionID))
+    if (!current() || !sameSuggestionModel(session.model, latest.model)) return { ...empty, stale: true }
+    const text = sanitizeSuggestion(extractText(result))
+    if (text && text !== options.previousSuggestion?.trim()) return { text, model: candidate, summary }
   }
   if (!sawResponse && lastError !== undefined) throw lastError
-  return { text: null, summary }
+  return empty
 }
 
 export interface AutoSuggestState {

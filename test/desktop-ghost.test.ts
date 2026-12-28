@@ -28,7 +28,9 @@ function desktop(firstReply?: Promise<string>) {
   Reflect.set(globalThis, "task", { spawn: (job: () => Promise<void>) => jobs.push(job()) })
   const session = { id: "s", messages: 2, status: "idle", messagesVersion: 1 }
   const state = { text: "", preview: "", composing: false, attached: false, focused: false, active: true }
+  let model: { providerId: string; modelId: string; variant?: string } | undefined
   const Composer = {
+    Model: () => model,
     TextChanged: signal(),
     Submitted: signal(),
     Text: () => state.text,
@@ -46,6 +48,7 @@ function desktop(firstReply?: Promise<string>) {
   const forms = signal()
   const prompts: string[] = []
   const notices: string[] = []
+  const requests: Array<{ path: string; body: unknown }> = []
   const Server = {
     Connected: signal(), OnEvent: () => forms, IsLive: () => true, EncodeUri: identity,
     async RequestAsync(method: string, path: string, body: { prompt: string }) {
@@ -56,6 +59,7 @@ function desktop(firstReply?: Promise<string>) {
         { id: "a", type: "assistant", content: [{ type: "text", text: "已修复" }] },
       ]
       if (method === "POST") {
+        requests.push({ path, body })
         prompts.push(body.prompt)
         data = { text: prompts.length === 1 ? await (firstReply ?? "添加测试") : "检查改动" }
       }
@@ -78,7 +82,8 @@ function desktop(firstReply?: Promise<string>) {
   async function drain() {
     while (jobs.length) await jobs.shift()
   }
-  return { mount, drain, jobs, toolbar, session, state, Composer, Sessions, Disposing, forms, prompts, notices }
+  const select = (value: typeof model) => { model = value }
+  return { select, requests, mount, drain, jobs, toolbar, session, state, Composer, Sessions, Disposing, forms, prompts, notices }
 }
 
 test("idle reply previews once, wand regenerates, only explicit acceptance inserts", async () => {
@@ -187,4 +192,22 @@ test("an older response cannot replace a newer preview after typing and clearing
   first.resolve("迟到的建议")
   await d.drain()
   expect(d.state).toMatchObject({ preview: "检查改动", text: "" })
+})
+
+test("desktop passes the live model to explicit generation and ignores late variant changes", async () => {
+  const reply = Promise.withResolvers<string>()
+  const d = desktop(reply.promise)
+  d.select({ providerId: "p", modelId: "m", variant: "high" })
+  d.mount()
+  d.toolbar().onPress()
+  await Bun.sleep(0)
+  expect(d.requests[0]).toMatchObject({
+    path: "/api/experimental/generate/text",
+    body: { model: { providerID: "p", id: "m", variant: "high" } },
+  })
+  d.select({ providerId: "p", modelId: "m", variant: "low" })
+  reply.resolve("旧建议")
+  await d.drain()
+  expect(d.state.preview).toBe("")
+  expect(d.requests).toHaveLength(1)
 })

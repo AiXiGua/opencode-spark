@@ -137,8 +137,8 @@ describe("auto suggestion guards", () => {
   })
 })
 
-function fakeApi(opts: { context?: unknown; models?: unknown; sessionModel?: { providerID: string; id: string }; fail?: string[]; replies?: Record<string, string> } = {}) {
-  const calls: Array<{ kind: string; model?: string; prompt?: string }> = []
+function fakeApi(opts: { context?: unknown; models?: unknown; sessionModel?: { providerID: string; id: string; variant?: string }; fail?: string[]; replies?: Record<string, string> } = {}) {
+  const calls: Array<{ kind: string; model?: string; variant?: string; prompt?: string }> = []
   const api: TitleApi = {
     async getSession() {
       return { data: { id: "ses_1", model: opts.sessionModel, location: { directory: "/repo" } } }
@@ -157,25 +157,30 @@ function fakeApi(opts: { context?: unknown; models?: unknown; sessionModel?: { p
     },
     async generateText(input) {
       const key = input.model ? input.model.providerID + "/" + input.model.id : "none"
-      calls.push({ kind: "generateText", model: key, prompt: input.prompt })
+      calls.push({ kind: "generateText", model: key, variant: input.model?.variant, prompt: input.prompt })
       if (opts.fail?.includes(key)) throw new Error("Model unavailable: " + key)
       return { data: { text: opts.replies?.[key] ?? "建议：帮我补一下单元测试" } }
     },
     async generateInSession(_id, prompt) {
-      calls.push({ kind: "generateInSession", prompt })
-      return { data: { text: "继续" } }
+      const key = opts.sessionModel ? opts.sessionModel.providerID + "/" + opts.sessionModel.id : "session"
+      calls.push({ kind: "generateInSession", model: key, prompt })
+      if (opts.fail?.includes(key)) throw new Error("Model unavailable: " + key)
+      return { data: { text: opts.replies?.[key] ?? "建议：帮我补一下单元测试" } }
     },
   }
   return { api, calls }
 }
 
 describe("generateSuggestion", () => {
-  test("uses provider small model first and cleans the output", async () => {
+  test("uses the saved model and native prefix without embedding the transcript again", async () => {
     const { api, calls } = fakeApi({ sessionModel: { providerID: "anthropic", id: "claude-opus" } })
     const result = await generateSuggestion(api, "ses_1")
     expect(result.text).toBe("帮我补一下单元测试")
-    expect(calls[0]?.model).toBe("anthropic/claude-haiku")
-    expect(calls.some((c) => c.kind === "generateInSession")).toBe(false)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.kind).toBe("generateInSession")
+    expect(calls[0]?.prompt).not.toContain("<conversation>")
+    expect(calls[0]?.prompt).not.toContain("login.ts")
+    expect(calls[0]?.prompt).toContain("Do NOT call any tools")
   })
 
   test("falls back when the session model is unavailable", async () => {
@@ -186,20 +191,84 @@ describe("generateSuggestion", () => {
   })
 
   test("tries the next model when one fails", async () => {
-    const { api, calls } = fakeApi({ sessionModel: { providerID: "anthropic", id: "claude-opus" }, fail: ["anthropic/claude-haiku"] })
+    const { api, calls } = fakeApi({ sessionModel: { providerID: "anthropic", id: "claude-opus" }, fail: ["anthropic/claude-opus"] })
     const result = await generateSuggestion(api, "ses_1")
     expect(result.text).toBe("帮我补一下单元测试")
-    expect(calls.map((c) => c.model)).toEqual(["anthropic/claude-haiku", "anthropic/claude-opus"])
+    expect(calls.map((c) => c.model)).toEqual(["anthropic/claude-opus", "anthropic/claude-haiku"])
   })
 
   test("passes previous suggestion and avoids repeating it", async () => {
     const { api, calls } = fakeApi({
       sessionModel: { providerID: "anthropic", id: "claude-opus" },
-      replies: { "anthropic/claude-haiku": "帮我补测试", "anthropic/claude-opus": "提交改动" },
+      replies: { "anthropic/claude-opus": "帮我补测试", "anthropic/claude-haiku": "提交改动" },
     })
     const result = await generateSuggestion(api, "ses_1", { previousSuggestion: "帮我补测试" })
     expect(calls[0]?.prompt).toContain("Previous suggestion: 帮我补测试")
     expect(result.text).toBe("提交改动")
+  })
+
+  test("uses a live variant over a saved variant, including the default variant", async () => {
+    const ref = { providerID: "anthropic", id: "claude-opus" }
+    for (const variant of ["high", undefined]) {
+      const { api, calls } = fakeApi({ sessionModel: { ...ref, variant: "low" } })
+      api.getAgent = async () => ({ model: { ...ref, variant: "minimal" } })
+      await generateSuggestion(api, "s", { selectedModel: { ...ref, variant } })
+      expect(calls[0]).toMatchObject({ kind: "generateText", model: "anthropic/claude-opus", variant })
+      expect(calls[0]?.prompt).toContain("login.ts")
+    }
+  })
+
+  test("uses the last assistant model or later model switch without a saved model", async () => {
+    const model = { providerID: "openai", id: "gpt-big", variant: "high" }
+    for (const type of ["assistant", "model-switched"]) {
+      const { api, calls } = fakeApi({ context: [...conversation, { type, model }] })
+      await generateSuggestion(api, "s")
+      expect(calls[0]).toMatchObject({ kind: "generateText", model: "openai/gpt-big", variant: "high" })
+    }
+  })
+
+  test("falls back from an unavailable saved model to recent interaction before the title agent", async () => {
+    const { api, calls } = fakeApi({
+      sessionModel: { providerID: "removed", id: "old" },
+      context: [...conversation, { type: "assistant", model: { providerID: "anthropic", id: "claude-opus" } }],
+    })
+    api.getAgent = async () => ({ model: { providerID: "openai", id: "gpt-big" } })
+    await generateSuggestion(api, "s")
+    expect(calls[0]?.model).toBe("anthropic/claude-opus")
+  })
+
+  test("an unsaved selection failure can fall back to the saved session with a native prefix", async () => {
+    const { api, calls } = fakeApi({
+      sessionModel: { providerID: "anthropic", id: "claude-opus", variant: "high" },
+      fail: ["openai/gpt-big"],
+    })
+    const result = await generateSuggestion(api, "s", { selectedModel: { providerID: "openai", id: "gpt-big" } })
+    expect(calls.map(c => c.kind)).toEqual(["generateText", "generateInSession"])
+    expect(calls[1]?.prompt).not.toContain("<conversation>")
+    expect(result.model?.variant).toBe("high")
+  })
+
+  test("missing catalog preserves an explicit unsaved selection", async () => {
+    const { api, calls } = fakeApi({ sessionModel: { providerID: "a", id: "old" } })
+    api.listModels = async () => { throw new Error("offline") }
+    await generateSuggestion(api, "s", { selectedModel: { providerID: "b", id: "new", variant: "high" } })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toMatchObject({ kind: "generateText", model: "b/new", variant: "high" })
+  })
+
+  test("drops a stale result if the saved model changes during generation", async () => {
+    const { api, calls } = fakeApi()
+    let count = 0
+    api.getSession = async () => ({ model: { providerID: "anthropic", id: "claude-opus", variant: String(count++) } })
+    expect(await generateSuggestion(api, "s")).toMatchObject({ text: null, stale: true })
+    expect(calls).toHaveLength(1)
+  })
+
+  test("filters disabled models and limits failures to four distinct models", async () => {
+    const pool = Array.from({ length: 7 }, (_, i) => ({ providerID: "p", id: String(i), enabled: i > 0 }))
+    const { api, calls } = fakeApi({ models: pool, sessionModel: pool[1], fail: pool.map(m => "p/" + m.id) })
+    await expect(generateSuggestion(api, "s", { selectedModel: pool[0] })).rejects.toThrow("Model unavailable")
+    expect(calls.map(c => c.model)).toEqual(["p/1", "p/2", "p/3", "p/4"])
   })
 
   test("does not call a model for an empty session", async () => {
