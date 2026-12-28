@@ -19,6 +19,14 @@ import {
 } from "./core"
 import { decideTitleApply, sanitizeGeneratedTitle } from "./title"
 import { generateTitleText, type TitleApi } from "./title-generate"
+import {
+  alreadySuggested,
+  canApplySuggestion,
+  canAutoSuggest,
+  generateSuggestion,
+  NoSuggestionModelError,
+  summarizeConversation,
+} from "./suggestion"
 
 const DIALOG_ID = "explain-dialog"
 
@@ -653,6 +661,195 @@ export default plugin.defineWindow((ctx) => {
               help: "重新生成标题",
               label: "重新生成标题",
               onPress: view.Handler(() => regenerateTitle(sessionId)),
+            }),
+      )
+    },
+  })
+
+  // ---- Next-prompt suggestion (auto-fill + composer.toolbar wand) ----
+  const Composer = ctx.GetService("Composer")
+  // Latest reply key already auto-suggested per session
+  const suggestedReply: Record<string, string> = {}
+  // Last suggestion filled into the composer per session (auto or manual)
+  const lastSuggestion: Record<string, string> = {}
+  // Sessions with a suggestion request in flight
+  const suggesting: Record<string, boolean> = {}
+  // Sessions whose auto check is scheduled/running
+  const autoChecking: Record<string, boolean> = {}
+
+  function composerEmpty(): boolean {
+    try {
+      if (typeof Composer.IsEmpty === "function") return Composer.IsEmpty()
+    } catch {
+      // fall through to text check
+    }
+    return Composer.Text().trim().length === 0
+  }
+
+  function composerComposing(): boolean {
+    try {
+      return typeof Composer.Composing === "function" ? Composer.Composing() : false
+    } catch {
+      return false
+    }
+  }
+
+  function composerActive(): boolean {
+    try {
+      return typeof Composer.Active === "function" ? Composer.Active() : true
+    } catch {
+      return true
+    }
+  }
+
+  function routedSessionId(): string | undefined {
+    return Sessions.Routed()?.id ?? undefined
+  }
+
+  function suggestionErrorText(cause: unknown): string {
+    if (cause instanceof NoSuggestionModelError) return cause.message
+    const msg = cause instanceof Error && cause.message ? cause.message : String(cause)
+    return "生成建议提示词失败：" + msg
+  }
+
+  async function runSuggestion(sessionId: string, previousSuggestion?: string) {
+    return generateSuggestion(titleApi, sessionId, { language: languageOption, previousSuggestion })
+  }
+
+  function scheduleAutoSuggest(sessionId: string | undefined) {
+    if (!sessionId || autoChecking[sessionId]) return
+    autoChecking[sessionId] = true
+    task.spawn(async () => {
+      try {
+        await new Promise<void>((resolve) => setTimeout(() => resolve(), 600))
+        await autoSuggest(sessionId)
+      } catch {
+        // Background suggestion failures are silent.
+      } finally {
+        delete autoChecking[sessionId]
+      }
+    })
+  }
+
+  async function autoSuggest(sessionId: string) {
+    const session = Sessions.Get(sessionId)
+    if (!session || !Server.IsLive() || !composerActive()) return
+    const eligible = () =>
+      canAutoSuggest({
+        status: session.status,
+        busy: session.busy,
+        hasPendingQuestion: session.status === "waiting-question" || Boolean(activeForms[sessionId]),
+        composerEmpty: composerEmpty(),
+        composing: composerComposing(),
+        isRouted: routedSessionId() === sessionId,
+      })
+    if (!eligible() || suggesting[sessionId]) return
+    if (session.messages === 0) return
+
+    const summary = summarizeConversation(await getJson(sessionPath(sessionId) + "/context"))
+    if (!summary.hasUser || !summary.hasAssistant) return
+    const replyKey = summary.latestAssistantID ?? String(session.messagesVersion)
+    if (alreadySuggested(suggestedReply[sessionId], replyKey)) return
+    if (!eligible()) return
+
+    // Mark before generating so the same reply is not retried repeatedly.
+    suggestedReply[sessionId] = replyKey
+    suggesting[sessionId] = true
+    changed.Fire()
+    try {
+      const result = await runSuggestion(sessionId)
+      if (!result.text) return
+      const latest = Sessions.Get(sessionId)
+      const stillIdle =
+        latest !== null &&
+        (latest.status !== undefined ? latest.status === "idle" : !latest.busy) &&
+        latest.status !== "waiting-question" &&
+        !activeForms[sessionId]
+      if (
+        !stillIdle ||
+        !canApplySuggestion({
+          startedSessionID: sessionId,
+          routedSessionID: routedSessionId(),
+          composerEmpty: composerEmpty(),
+          composing: composerComposing(),
+        })
+      ) {
+        return
+      }
+      Composer.SetText(result.text)
+      lastSuggestion[sessionId] = result.text
+    } finally {
+      delete suggesting[sessionId]
+      changed.Fire()
+    }
+  }
+
+  function manualSuggest(sessionId: string) {
+    if (!sessionId || suggesting[sessionId]) return
+    if (!Server.IsLive()) {
+      Toast.Show({ title: "猜一句提示词失败", description: "当前未连接到 OpenCode 服务。", variant: "error" })
+      return
+    }
+    const current = Composer.Text().trim()
+    const previous = current && current === lastSuggestion[sessionId] ? current : undefined
+    suggesting[sessionId] = true
+    changed.Fire()
+    task.spawn(async () => {
+      try {
+        const result = await runSuggestion(sessionId, previous)
+        if (!result.summary.hasUser) {
+          Toast.Info("还没有对话内容", "先和 Agent 对话一轮后，再猜下一句提示词。")
+          return
+        }
+        if (!result.text) {
+          Toast.Show({ title: "猜一句提示词失败", description: "模型返回了空内容，已保留输入框原有内容。", variant: "error" })
+          return
+        }
+        if (routedSessionId() !== sessionId) {
+          Toast.Info("建议提示词未填入", "生成期间已切换到其他会话，输入框保持不变。")
+          return
+        }
+        Composer.SetText(result.text)
+        lastSuggestion[sessionId] = result.text
+        Composer.Focus()
+      } catch (cause) {
+        Toast.Show({ title: "猜一句提示词失败", description: suggestionErrorText(cause) + " 已保留输入框原有内容。", variant: "error" })
+      } finally {
+        delete suggesting[sessionId]
+        changed.Fire()
+      }
+    })
+  }
+
+  Sessions.Changed.Connect((session) => {
+    if (!session?.id) return
+    if (session.id !== routedSessionId()) return
+    if (session.status === "idle" || (session.status === undefined && !session.busy)) scheduleAutoSuggest(session.id)
+  })
+
+  Sessions.RoutedChanged.Connect((session) => {
+    if (session?.id) scheduleAutoSuggest(session.id)
+  })
+
+  ctx.AddSlot({
+    id: "suggest-prompt",
+    at: "composer.toolbar",
+    render: (view, props) => {
+      const sessionId = props.sessionId
+      if (!sessionId) return null
+      const busy = suggesting[sessionId] === true
+      const ver = changed.Version()
+      const hasPrevious = Boolean(lastSuggestion[sessionId])
+      return view.Memo("suggest-prompt-" + sessionId, ver + ":" + busy + ":" + hasPrevious, () =>
+        busy
+          ? ui.row({ align: "center", px: 4, help: "正在猜下一句提示词…" }, [ui.loader({ w: 14, h: 14 })])
+          : ui.button({
+              icon: "wand",
+              variant: "ghost",
+              size: "small",
+              help: hasPrevious ? "重新生成建议提示词" : "猜一句提示词",
+              label: "猜一句提示词",
+              onPress: view.Handler(() => manualSuggest(sessionId)),
             }),
       )
     },

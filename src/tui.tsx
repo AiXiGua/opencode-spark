@@ -7,6 +7,10 @@ import {
   sanitizeGeneratedTitle,
   generateTitleText,
   type TitleApi,
+  generateSuggestion,
+  NoSuggestionModelError,
+  shouldShowSuggestionBar,
+  summarizeConversation,
   clampQuestionIndex,
   ExplainCache,
   extractGenerateText,
@@ -282,7 +286,153 @@ export default Plugin.define({
       ),
     })
 
+
+    // ---- Next-prompt suggestion bar (session.composer.top) ----
+    type SuggestionState = { status: "idle" | "loading" | "ready"; text?: string }
+    const client = context.client
+    const suggestionApi: TitleApi = {
+      getSession: (id) => client.session.get({ sessionID: id }),
+      getContext: (id) => client.session.context({ sessionID: id }),
+      listModels: (directory) => client.model.list(directory ? { location: { directory } } : undefined),
+      defaultModel: (directory) => client.model.default(directory ? { location: { directory } } : undefined),
+      getAgent: (agentID, directory) =>
+        client.agent.get({ agentID, ...(directory ? { location: { directory } } : {}) }),
+      generateText: (input) => client.experimental.generate.text(input),
+      generateInSession: (id, prompt) => client.session.generate({ sessionID: id, prompt }),
+    }
+    const [suggestionRevision, setSuggestionRevision] = createSignal(0)
+    const bumpSuggestion = () => setSuggestionRevision((v) => v + 1)
+    const suggestionStates = new Map<string, SuggestionState>()
+    const suggestedReplies = new Map<string, string>()
+    const suggestionSending = new Set<string>()
+    const suggestionTokens = new Map<string, number>()
+
+    const suggestionState = (sessionID: string): SuggestionState => {
+      suggestionRevision()
+      return suggestionStates.get(sessionID) ?? { status: "idle" }
+    }
+    const setSuggestionState = (sessionID: string, state: SuggestionState) => {
+      suggestionStates.set(sessionID, state)
+      bumpSuggestion()
+    }
+    const hasPendingQuestion = (sessionID: string) => Boolean(getActiveQuestionForm(context, sessionID))
+
+    const requestSuggestion = async (sessionID: string, manual: boolean, previous?: string): Promise<void> => {
+      if (!sessionID || suggestionState(sessionID).status === "loading") return
+      const token = (suggestionTokens.get(sessionID) ?? 0) + 1
+      suggestionTokens.set(sessionID, token)
+      setSuggestionState(sessionID, { status: "loading" })
+      try {
+        const result = await generateSuggestion(suggestionApi, sessionID, {
+          language: languageOption(),
+          previousSuggestion: previous,
+        })
+        if (suggestionTokens.get(sessionID) !== token) return
+        if (!result.summary.hasUser) {
+          setSuggestionState(sessionID, { status: "idle" })
+          if (manual) context.ui.toast.show({ title: "猜一句提示词", message: "先和 Agent 对话一轮后，再猜下一句提示词。", variant: "info", sessionID })
+          return
+        }
+        if (!result.text) {
+          setSuggestionState(sessionID, previous ? { status: "ready", text: previous } : { status: "idle" })
+          if (manual) context.ui.toast.show({ title: "猜一句提示词", message: "模型返回了空内容，请稍后重试。", variant: "error", sessionID })
+          return
+        }
+        setSuggestionState(sessionID, { status: "ready", text: result.text })
+      } catch (cause) {
+        if (suggestionTokens.get(sessionID) !== token) return
+        setSuggestionState(sessionID, previous ? { status: "ready", text: previous } : { status: "idle" })
+        if (manual) {
+          const message = cause instanceof NoSuggestionModelError ? cause.message : "生成建议提示词失败：" + formatErrorMessage(cause)
+          context.ui.toast.show({ title: "猜一句提示词", message, variant: "error", sessionID })
+        }
+      }
+    }
+
+    const autoSuggest = async (sessionID: string): Promise<void> => {
+      try {
+        if (!sessionID || hasPendingQuestion(sessionID)) return
+        if (context.data.session.status(sessionID) !== "idle") return
+        if (suggestionState(sessionID).status === "loading") return
+        await context.data.session.message.sync(sessionID)
+        const summary = summarizeConversation(context.data.session.message.list(sessionID))
+        if (!summary.hasUser || !summary.hasAssistant) return
+        const replyKey = summary.latestAssistantID
+        if (replyKey && suggestedReplies.get(sessionID) === replyKey) return
+        if (hasPendingQuestion(sessionID)) return
+        if (replyKey) suggestedReplies.set(sessionID, replyKey)
+        await requestSuggestion(sessionID, false)
+      } catch {
+        // Background suggestion failures are silent.
+      }
+    }
+
+    const sendSuggestion = async (sessionID: string): Promise<void> => {
+      const state = suggestionState(sessionID)
+      if (state.status !== "ready" || !state.text || suggestionSending.has(sessionID)) return
+      suggestionSending.add(sessionID)
+      const text = state.text
+      setSuggestionState(sessionID, { status: "idle" })
+      try {
+        await context.client.session.prompt({ sessionID, text })
+      } catch (cause) {
+        setSuggestionState(sessionID, { status: "ready", text })
+        context.ui.toast.show({ title: "发送建议失败", message: formatErrorMessage(cause), variant: "error", sessionID })
+      } finally {
+        suggestionSending.delete(sessionID)
+      }
+    }
+
+    const dismissSuggestion = (sessionID: string) => {
+      suggestionTokens.set(sessionID, (suggestionTokens.get(sessionID) ?? 0) + 1)
+      setSuggestionState(sessionID, { status: "idle" })
+    }
+
+    const stopIdle = context.data.on("session.idle", (event) => {
+      void autoSuggest(event.data.sessionID)
+    })
+    const stopStatus = context.data.on("session.status", (event) => {
+      const status = event.data.status as unknown
+      const idle = status === "idle" || (typeof status === "object" && status !== null && (status as { type?: string }).type === "idle")
+      if (idle) void autoSuggest(event.data.sessionID)
+    })
+
+    const stopSuggestionSlot = context.ui.slot({
+      append: "session.composer.top",
+      render: ({ sessionID }) => (
+        <SuggestionBar
+          sessionID={sessionID}
+          state={() => suggestionState(sessionID)}
+          hidden={() => hasPendingQuestion(sessionID)}
+          onSend={() => void sendSuggestion(sessionID)}
+          onRegenerate={() => {
+            const current = suggestionState(sessionID)
+            void requestSuggestion(sessionID, true, current.status === "ready" ? current.text : undefined)
+          }}
+          onDismiss={() => dismissSuggestion(sessionID)}
+        />
+      ),
+    })
+
+    const stopSuggestFooter = context.ui.slot({
+      append: "prompt.footer",
+      render: ({ sessionID }) => (
+        <Show when={sessionID}>
+          {(id) => (
+            <SuggestionTrigger
+              visible={() => suggestionState(id()).status === "idle" && !hasPendingQuestion(id())}
+              onPress={() => void requestSuggestion(id(), true)}
+            />
+          )}
+        </Show>
+      ),
+    })
+
     return () => {
+      stopIdle()
+      stopStatus()
+      stopSuggestionSlot()
+      stopSuggestFooter()
       stopCreated()
       stopReplied()
       stopCancelled()
@@ -605,5 +755,74 @@ function TitleRegenerateEntry(props: {
         {busy() ? "✨ 正在生成标题…" : "✨"}
       </text>
     </box>
+  )
+}
+
+function SuggestionBar(props: {
+  sessionID: string
+  state: () => { status: "idle" | "loading" | "ready"; text?: string }
+  hidden: () => boolean
+  onSend: () => void
+  onRegenerate: () => void
+  onDismiss: () => void
+}) {
+  const context = usePlugin()
+  const [hovered, setHovered] = createSignal(false)
+  const visible = () =>
+    shouldShowSuggestionBar({
+      hasPendingQuestion: props.hidden(),
+      status: props.state().status,
+    })
+  return (
+    <Show when={visible()}>
+      <box flexDirection="row" gap={2} paddingLeft={1} paddingRight={1}>
+        <Show
+          when={props.state().status === "ready" && props.state().text}
+          fallback={<text fg={context.theme.text.muted}>✨ 正在猜下一句提示词…</text>}
+        >
+          {(text) => (
+            <>
+              <box
+                flexShrink={1}
+                onMouseOver={() => setHovered(true)}
+                onMouseOut={() => setHovered(false)}
+                onMouseUp={props.onSend}
+              >
+                <text
+                  fg={hovered() ? context.theme.text.action.primary.hovered : context.theme.text.action.primary.base}
+                >
+                  ✨ 建议：{text()}
+                </text>
+              </box>
+              <text fg={context.theme.text.muted} onMouseUp={props.onSend}>
+                发送
+              </text>
+              <text fg={context.theme.text.muted} onMouseUp={props.onRegenerate}>
+                ↻
+              </text>
+              <text fg={context.theme.text.muted} onMouseUp={props.onDismiss}>
+                ×
+              </text>
+            </>
+          )}
+        </Show>
+        <Show when={props.state().status === "loading"}>
+          <text fg={context.theme.text.muted} onMouseUp={props.onDismiss}>
+            ×
+          </text>
+        </Show>
+      </box>
+    </Show>
+  )
+}
+
+function SuggestionTrigger(props: { visible: () => boolean; onPress: () => void }) {
+  const context = usePlugin()
+  return (
+    <Show when={props.visible()}>
+      <text fg={context.theme.text.muted} onMouseUp={props.onPress}>
+        ✨
+      </text>
+    </Show>
   )
 }
