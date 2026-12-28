@@ -26,8 +26,8 @@ afterEach(() => {
 function desktop(firstReply?: Promise<string>) {
   const jobs: Promise<void>[] = []
   Reflect.set(globalThis, "task", { spawn: (job: () => Promise<void>) => jobs.push(job()) })
-  const session = { id: "s", messages: 2, status: "idle", messagesVersion: 1 }
-  const state = { text: "", preview: "", composing: false, attached: false, focused: false, active: true }
+  const session = { id: "s", busy: false, messages: 2, status: "idle", messagesVersion: 1 }
+  const state = { text: "", preview: "", composing: false, attached: false, focused: false, active: true, shell: false, picker: false, dialog: false, route: "s", focusCalls: 0 }
   const Composer = {
     TextChanged: signal(),
     Submitted: signal(),
@@ -36,12 +36,14 @@ function desktop(firstReply?: Promise<string>) {
     Active: () => state.active,
     Composing: () => state.composing,
     Focused: () => state.focused,
-    Focus: () => { state.focused = true },
+    Focus: () => { state.focusCalls++; state.focused = true },
+    Picker: () => state.picker ? "agent" : null,
+    Quotable: () => !state.shell,
     InsertText: (text: string) => { state.text += text },
     SetGhostText: (text: string) => { state.preview = text },
     ClearGhostText: () => { state.preview = "" },
   }
-  const Sessions = { Changed: signal(), RoutedChanged: signal(), Routed: () => session, Get: () => session }
+  const Sessions = { Changed: signal(), RoutedChanged: signal(), Routed: () => ({ ...session, id: state.route }), Get: () => session }
   const Disposing = signal()
   const forms = signal()
   const prompts: string[] = []
@@ -62,13 +64,16 @@ function desktop(firstReply?: Promise<string>) {
       return { ok: true, json: { data } }
     },
   }
-  const services = { Composer, Server, Sessions, Toast: { Info: (title: string) => notices.push(title) } }
+  const services = { Composer, Server, Sessions, Dialog: { AnyOpen: () => state.dialog }, Toast: { Info: (title: string) => notices.push(title) } }
+  type Command = { id: string; enabled(): boolean; run(): boolean }
+  const commands: Command[] = []
   let render: Function
   const view = { Handler: identity, Memo: (_: string, __: string, build: Function) => build() }
   function mount() {
     init({
       options: {}, Disposing, GetService: (name: keyof typeof services) => services[name],
       CreateSignal: () => ({ Fire() {}, Version: () => 1 }), AddDialog() {},
+      AddCommand(command: Command) { commands.push(command) },
       AddSlot(slot: { id: string; render: Function }) {
         if (slot.id === "suggest-prompt") render = slot.render
       },
@@ -78,7 +83,7 @@ function desktop(firstReply?: Promise<string>) {
   async function drain() {
     while (jobs.length) await jobs.shift()
   }
-  return { mount, drain, jobs, toolbar, session, state, Composer, Sessions, Disposing, forms, prompts, notices }
+  return { commands, mount, drain, jobs, toolbar, session, state, Composer, Sessions, Disposing, forms, prompts, notices }
 }
 
 test("idle reply previews once, wand regenerates, only explicit acceptance inserts", async () => {
@@ -187,4 +192,74 @@ test("an older response cannot replace a newer preview after typing and clearing
   first.resolve("迟到的建议")
   await d.drain()
   expect(d.state).toMatchObject({ preview: "检查改动", text: "" })
+})
+
+test("Desktop Tab accepts once without moving focus or sending a prompt", async () => {
+  const d = desktop()
+  d.mount()
+  expect(d.commands).toHaveLength(1)
+  const [tab] = d.commands
+  expect(tab).toMatchObject({ id: "accept-suggestion", bind: "tab", editable: true, requiresSession: true, hidden: true })
+  d.state.focused = true
+  expect(tab.enabled()).toBe(false)
+  expect(tab.run()).toBe(false)
+  d.toolbar().onPress()
+  expect(tab.run()).toBe(false)
+  await d.drain()
+  expect(tab.enabled()).toBe(true)
+  expect(tab.run()).toBe(true)
+  expect(tab.enabled()).toBe(false)
+  expect(tab.run()).toBe(false)
+  expect(d.state).toMatchObject({ text: "添加测试", preview: "", focusCalls: 0 })
+  expect(d.prompts).toHaveLength(1)
+})
+
+test("Tab declines synchronously if focus, route, draft or session changes after enabled", async () => {
+  for (const change of [
+    { focused: false }, { active: false }, { text: " " }, { text: "用户输入" }, { attached: true },
+    { composing: true }, { picker: true }, { dialog: true }, { shell: true }, { route: "other" },
+  ]) {
+    const d = desktop()
+    d.mount()
+    d.toolbar().onPress()
+    await d.drain()
+    const [tab] = d.commands
+    d.state.focused = true
+    expect(tab.enabled()).toBe(true)
+    Object.assign(d.state, change)
+    expect(tab.run()).toBe(false)
+    expect(tab.enabled()).toBe(false)
+    expect(d.state).toMatchObject({ text: change.text ?? "", focusCalls: 0 })
+  }
+})
+
+test("Tab cannot accept a stale reply, active task, pending question or dismissed suggestion", async () => {
+  for (const reason of ["busy", "question", "version", "dismiss", "route", "dispose"]) {
+    const d = desktop()
+    d.mount()
+    d.state.focused = true
+    d.toolbar().onPress()
+    await d.drain()
+    const [tab] = d.commands
+    expect(tab.enabled()).toBe(true)
+    if (reason === "busy") d.session.busy = true
+    if (reason === "question") d.session.status = "waiting-question"
+    if (reason === "version") d.session.messagesVersion++
+    if (reason === "dismiss") d.toolbar()[1].onPress()
+    if (reason === "route") d.Sessions.RoutedChanged.fire(undefined)
+    if (reason === "dispose") d.Disposing.fire()
+    expect(tab.run()).toBe(false)
+    expect(d.state.text).toBe("")
+  }
+})
+
+test("missing Tab guards leave toolbar acceptance available", async () => {
+  const d = desktop()
+  Reflect.deleteProperty(d.Composer, "Quotable")
+  d.mount()
+  expect(d.commands).toHaveLength(0)
+  d.toolbar().onPress()
+  await d.drain()
+  d.toolbar()[0].onPress()
+  expect(d.state).toMatchObject({ text: "添加测试", focused: true })
 })
