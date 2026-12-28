@@ -779,7 +779,12 @@ export default plugin.defineWindow((ctx) => {
     typeof Composer.Focused === "function" &&
     typeof Composer.InsertText === "function" &&
     typeof Composer.IsEmpty === "function" &&
-    typeof Composer.Composing === "function"
+    typeof Composer.Composing === "function" &&
+    typeof Composer.Quotable === "function" &&
+    typeof Composer.Picker === "function" &&
+    typeof Dialog.AnyOpen === "function" &&
+    typeof ctx.AddCommand === "function"
+
   function selectedModel() {
     const model = Composer.Model?.()
     if (!model) return undefined
@@ -817,16 +822,6 @@ export default plugin.defineWindow((ctx) => {
     })
   }
 
-  function acceptSuggestion(item: NonNullable<typeof ghost>, keyboard = false): boolean {
-    if (ghost !== item) return false
-    const valid = eligible(item)
-    cancelSuggestion()
-    if (!valid) return false
-    Composer.InsertText(item.text)
-    if (!keyboard && !Composer.Focused()) Composer.Focus()
-    return true
-  }
-
   function canAcceptTab() {
     // The host caches enabled predicates. Track changes to our window-local preview too.
     changed.Version()
@@ -840,13 +835,7 @@ export default plugin.defineWindow((ctx) => {
       eligible(ghost)
   }
 
-  if (
-    supportsGhost &&
-    typeof Composer.Quotable === "function" &&
-    typeof Composer.Picker === "function" &&
-    typeof Dialog.AnyOpen === "function" &&
-    typeof ctx.AddCommand === "function"
-  ) {
+  if (supportsGhost) {
     ctx.AddCommand({
       id: "accept-suggestion",
       title: "采纳下一条提示词建议",
@@ -856,7 +845,13 @@ export default plugin.defineWindow((ctx) => {
       requiresSession: true,
       enabled: canAcceptTab,
       // Decline synchronously so the host can continue normal Tab handling.
-      run: () => !!ghost && canAcceptTab() && acceptSuggestion(ghost, true),
+      run: () => {
+        if (!ghost || !canAcceptTab()) return false
+        const text = ghost.text
+        cancelSuggestion()
+        Composer.InsertText(text)
+        return true
+      },
     })
   }
 
@@ -879,7 +874,7 @@ export default plugin.defineWindow((ctx) => {
   }
 
   function scheduleAutoSuggest(id: string) {
-    if (!supportsGhost || scheduled || pending || ghost || disposed) return
+    if (ctx.options.autoSuggest === false || !supportsGhost || scheduled || pending || ghost || disposed) return
     const session = Sessions.Get(id)
     if (!session || !session.messages) return
     const target = { id, version: session.messagesVersion, model: selectedModel() }
@@ -917,6 +912,8 @@ export default plugin.defineWindow((ctx) => {
     }
     const previous = ghost?.id === id ? ghost.text : undefined
     cancelSuggestion()
+    // Return focus from the wand immediately. Never steal it when a response arrives.
+    if (!Composer.Focused()) Composer.Focus()
     startSuggestion(target, true, previous)
   }
 
@@ -990,14 +987,13 @@ export default plugin.defineWindow((ctx) => {
       if (!sessionId) return null
       const busy = pending?.id === sessionId || optimizing[wandKey(sessionId)] === true
       const ver = changed.Version()
-      const item = ghost?.id === sessionId ? ghost : undefined
-      const mode = item ? "regenerate" : decideWandMode(Composer.Text(), undefined)
+      const mode = ghost?.id === sessionId ? "regenerate" : decideWandMode(Composer.Text(), undefined)
       const tip = wandTooltip(mode)
       return view.Memo("suggest-prompt-" + sessionId, ver + ":" + busy + ":" + mode, () => {
         if (busy) {
           return ui.row({ align: "center", px: 4, help: mode === "optimize" ? "正在优化提示词…" : "正在猜下一句提示词…" }, [ui.loader({ w: 14, h: 14 })])
         }
-        const wand = ui.button({
+        return ui.button({
           icon: "wand",
           variant: "ghost",
           size: "small",
@@ -1005,20 +1001,6 @@ export default plugin.defineWindow((ctx) => {
           label: tip,
           onPress: view.Handler(() => onWandPress(sessionId)),
         })
-        if (!item) return wand
-        return ui.row({ align: "center" }, [
-          ui.button({
-            text: "采纳", size: "small", variant: "ghost", help: "填入建议，编辑后可发送",
-            onPress: view.Handler(() => acceptSuggestion(item)),
-          }),
-          ui.button({
-            text: "忽略", size: "small", variant: "ghost", help: "忽略这条建议",
-            onPress: view.Handler(() => {
-              if (ghost === item) cancelSuggestion()
-            }),
-          }),
-          wand,
-        ])
       })
     },
   })

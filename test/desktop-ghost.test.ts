@@ -73,9 +73,9 @@ function desktop(firstReply?: Promise<string>) {
   const commands: Command[] = []
   let render: Function
   const view = { Handler: identity, Memo: (_: string, __: string, build: Function) => build() }
-  function mount() {
+  function mount(options: { autoSuggest?: boolean } = {}) {
     init({
-      options: {}, Disposing, GetService: (name: keyof typeof services) => services[name],
+      options, Disposing, GetService: (name: keyof typeof services) => services[name],
       CreateSignal: () => ({ Fire() {}, Version: () => 1 }), AddDialog() {},
       AddCommand(command: Command) { commands.push(command) },
       AddSlot(slot: { id: string; render: Function }) {
@@ -97,14 +97,15 @@ test("idle reply previews once, wand regenerates, only explicit acceptance inser
   d.Sessions.Changed.fire(d.session)
   await d.drain()
   expect(d.state).toMatchObject({ preview: "添加测试", text: "", focused: false })
-  const [stale, , wand] = d.toolbar()
+  const wand = d.toolbar()
+  expect(wand.icon).toBe("wand")
   expect(wand.label).toBe("换一句建议提示词")
   wand.onPress()
   await d.drain()
   expect(d.prompts[1]).toContain("Previous suggestion: 添加测试")
-  stale.onPress()
   expect(d.state).toMatchObject({ preview: "检查改动", text: "" })
-  d.toolbar()[0].onPress()
+  d.state.focused = true
+  expect(d.commands[0].run()).toBe(true)
   expect(d.state).toMatchObject({ preview: "", text: "检查改动", focused: true })
   expect(d.toolbar().label).toBe("优化提示词")
   expect(d.prompts).toHaveLength(2)
@@ -115,7 +116,8 @@ test("dismissal suppresses repeat suggestions for the same reply", async () => {
   d.mount()
   d.toolbar().onPress()
   await d.drain()
-  d.toolbar()[1].onPress()
+  d.Composer.TextChanged.fire("x")
+  d.Composer.TextChanged.fire("")
   d.Sessions.Changed.fire(d.session)
   await d.drain()
   expect(d.state.preview).toBe("")
@@ -157,17 +159,48 @@ for (const reason of ["edit", "route", "busy", "question", "submit", "dispose", 
   })
 }
 
-test("rechecks draft, attachments, IME and active composer at acceptance", async () => {
-  for (const change of [{ text: "我的输入" }, { attached: true }, { composing: true }, { active: false }]) {
-    const d = desktop()
-    d.mount()
-    d.toolbar().onPress()
-    await d.drain()
-    const accept = d.toolbar()[0]
-    Object.assign(d.state, change)
-    accept.onPress()
-    expect(d.state).toMatchObject({ preview: "", text: change.text ?? "" })
-  }
+test("autoSuggest false skips idle and route checks but the wand still previews, regenerates and accepts", async () => {
+  const d = desktop()
+  d.mount({ autoSuggest: false })
+  await d.drain()
+  d.Sessions.Changed.fire(d.session)
+  expect(d.jobs).toHaveLength(0)
+  d.Sessions.RoutedChanged.fire(d.session)
+  await d.drain()
+  expect(d.prompts).toHaveLength(0)
+  expect(d.toolbar().label).toBe("猜一句提示词")
+  d.toolbar().onPress()
+  await d.drain()
+  expect(d.state).toMatchObject({ preview: "添加测试", text: "" })
+  expect(d.toolbar()).toMatchObject({ icon: "wand", label: "换一句建议提示词" })
+  d.toolbar().onPress()
+  await d.drain()
+  expect(d.prompts).toHaveLength(2)
+  expect(d.state).toMatchObject({ focused: true, focusCalls: 1 })
+  expect(d.commands[0].run()).toBe(true)
+  expect(d.state).toMatchObject({ preview: "", text: "检查改动" })
+  expect(d.toolbar().label).toBe("优化提示词")
+})
+
+test("a manual response never pulls focus back after the user leaves", async () => {
+  const reply = Promise.withResolvers<string>()
+  const d = desktop(reply.promise)
+  d.mount({ autoSuggest: false })
+  d.toolbar().onPress()
+  expect(d.state.focused).toBe(true)
+  d.state.focused = false
+  reply.resolve("添加测试")
+  await d.drain()
+  expect(d.state).toMatchObject({ focused: false, focusCalls: 1, preview: "添加测试" })
+  expect(d.commands[0].run()).toBe(false)
+})
+
+test("explicit autoSuggest true still schedules previews on route changes", async () => {
+  const d = desktop()
+  d.mount({ autoSuggest: true })
+  d.Sessions.RoutedChanged.fire(d.session)
+  await d.drain()
+  expect(d.state.preview).toBe("添加测试")
 })
 
 test("missing ghost API skips generation and explains manual failure", async () => {
@@ -234,7 +267,7 @@ test("Tab declines synchronously if focus, route, draft or session changes after
     Object.assign(d.state, change)
     expect(tab.run()).toBe(false)
     expect(tab.enabled()).toBe(false)
-    expect(d.state).toMatchObject({ text: change.text ?? "", focusCalls: 0 })
+    expect(d.state).toMatchObject({ text: change.text ?? "", focusCalls: 1 })
   }
 })
 
@@ -251,7 +284,7 @@ test("Tab cannot accept a stale reply, active task, pending question or dismisse
     if (reason === "busy") d.session.busy = true
     if (reason === "question") d.session.status = "waiting-question"
     if (reason === "version") d.session.messagesVersion++
-    if (reason === "dismiss") d.toolbar()[1].onPress()
+    if (reason === "dismiss") d.Composer.TextChanged.fire("x")
     if (reason === "route") d.Sessions.RoutedChanged.fire(undefined)
     if (reason === "dispose") d.Disposing.fire()
     expect(tab.run()).toBe(false)
@@ -259,15 +292,15 @@ test("Tab cannot accept a stale reply, active task, pending question or dismisse
   }
 })
 
-test("missing Tab guards leave toolbar acceptance available", async () => {
+test("missing Tab guards skip previews that cannot be accepted", async () => {
   const d = desktop()
   Reflect.deleteProperty(d.Composer, "Quotable")
   d.mount()
   expect(d.commands).toHaveLength(0)
   d.toolbar().onPress()
   await d.drain()
-  d.toolbar()[0].onPress()
-  expect(d.state).toMatchObject({ text: "添加测试", focused: true })
+  expect(d.prompts).toHaveLength(0)
+  expect(d.notices).toEqual(["无法预览建议"])
 })
 
 test("desktop passes the live model to explicit generation and ignores late variant changes", async () => {
