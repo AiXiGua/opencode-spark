@@ -17,7 +17,8 @@ import {
   type GuiExplainEntry,
   type GuiForm,
 } from "./core"
-import { buildTitlePrompt, decideTitleApply, sanitizeGeneratedTitle } from "./title"
+import { decideTitleApply, sanitizeGeneratedTitle } from "./title"
+import { generateTitleText, type TitleApi } from "./title-generate"
 
 const DIALOG_ID = "explain-dialog"
 
@@ -552,6 +553,38 @@ export default plugin.defineWindow((ctx) => {
     return readSessionTitle(res.json)
   }
 
+  async function fetchSession(sessionId: string): Promise<unknown> {
+    const res = await Server.RequestAsync("GET", sessionPath(sessionId))
+    if (!res.ok) throw new Error(res.error && res.error.trim() ? res.error.trim() : `读取会话失败（HTTP ${res.status}）`)
+    return res.json
+  }
+
+  function locationQuery(directory?: string): string {
+    return directory ? `?location[directory]=${Server.EncodeUri(directory)}` : ""
+  }
+
+  async function getJson(path: string): Promise<unknown> {
+    const res = await Server.RequestAsync("GET", path)
+    if (!res.ok) throw new Error(res.error && res.error.trim() ? res.error.trim() : `HTTP ${res.status}`)
+    return res.json
+  }
+
+  async function postJson(path: string, body: unknown): Promise<unknown> {
+    const res = await Server.RequestAsync("POST", path, body)
+    if (!res.ok) throw new Error(res.error && res.error.trim() ? res.error.trim() : `HTTP ${res.status}`)
+    return res.json
+  }
+
+  const titleApi: TitleApi = {
+    getSession: (id) => fetchSession(id),
+    getContext: (id) => getJson(`${sessionPath(id)}/context`),
+    listModels: (directory) => getJson(`/api/model${locationQuery(directory)}`),
+    defaultModel: (directory) => getJson(`/api/model/default${locationQuery(directory)}`),
+    getAgent: (agentID, directory) => getJson(`/api/agent/${Server.EncodeUri(agentID)}${locationQuery(directory)}`),
+    generateText: (input) => postJson("/api/experimental/generate/text", input),
+    generateInSession: (id, prompt) => postJson(`${sessionPath(id)}/generate`, { prompt }),
+  }
+
   function regenerateTitle(sessionId: string) {
     if (!sessionId || titleJobs[sessionId]) return
     if (!Server.IsLive()) {
@@ -562,16 +595,14 @@ export default plugin.defineWindow((ctx) => {
     changed.Fire()
     task.spawn(async () => {
       try {
-        const titleAtStart = await fetchSessionTitle(sessionId)
-        const res = await Server.RequestAsync("POST", `${sessionPath(sessionId)}/generate`, {
-          prompt: buildTitlePrompt({ language: languageOption, currentTitle: titleAtStart }),
+        const sessionInfo = await fetchSession(sessionId)
+        const titleAtStart = readSessionTitle(sessionInfo)
+        const result = await generateTitleText(titleApi, sessionId, {
+          language: languageOption,
+          currentTitle: titleAtStart,
+          session: sessionInfo,
         })
-        if (!res.ok) {
-          const msg = res.error && res.error.trim() ? res.error.trim() : `HTTP ${res.status}`
-          Toast.Show({ title: "重新生成标题失败", description: `${msg}，已保留原标题。`, variant: "error" })
-          return
-        }
-        const generated = sanitizeGeneratedTitle(extractGenerateText(res.json))
+        const generated = sanitizeGeneratedTitle(result.text)
         if (!generated) {
           Toast.Show({ title: "重新生成标题失败", description: "模型返回了空内容，已保留原标题。", variant: "error" })
           return

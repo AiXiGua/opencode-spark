@@ -3,9 +3,10 @@ import { SyntaxStyle, TextAttributes, type ScrollBoxRenderable } from "@opentui/
 import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js"
 import {
   buildExplainPrompt,
-  buildTitlePrompt,
   decideTitleApply,
   sanitizeGeneratedTitle,
+  generateTitleText,
+  type TitleApi,
   clampQuestionIndex,
   ExplainCache,
   extractGenerateText,
@@ -216,11 +217,23 @@ export default Plugin.define({
       try {
         const before = await context.client.session.get({ sessionID })
         const titleAtStart = before.title
-        const result = await context.client.session.generate({
-          sessionID,
-          prompt: buildTitlePrompt({ language: languageOption(), currentTitle: titleAtStart }),
+        const client = context.client
+        const titleApi: TitleApi = {
+          getSession: (id) => client.session.get({ sessionID: id }),
+          getContext: (id) => client.session.context({ sessionID: id }),
+          listModels: (directory) => client.model.list(directory ? { location: { directory } } : undefined),
+          defaultModel: (directory) => client.model.default(directory ? { location: { directory } } : undefined),
+          getAgent: (agentID, directory) =>
+            client.agent.get({ agentID, ...(directory ? { location: { directory } } : {}) }),
+          generateText: (input) => client.experimental.generate.text(input),
+          generateInSession: (id, prompt) => client.session.generate({ sessionID: id, prompt }),
+        }
+        const result = await generateTitleText(titleApi, sessionID, {
+          language: languageOption(),
+          currentTitle: titleAtStart,
+          session: before,
         })
-        const generated = sanitizeGeneratedTitle(extractGenerateText(result))
+        const generated = sanitizeGeneratedTitle(result.text)
         if (!generated) {
           notifyTitle(sessionID, "error", "模型返回了空内容，已保留原标题。")
           return
