@@ -27,6 +27,7 @@ import {
   NoSuggestionModelError,
   summarizeConversation,
 } from "./suggestion"
+import { canApplyOptimized, decideWandMode, optimizePrompt, wandTooltip } from "./optimize"
 
 const DIALOG_ID = "explain-dialog"
 
@@ -668,6 +669,108 @@ export default plugin.defineWindow((ctx) => {
 
   // ---- Next-prompt suggestion (auto-fill + composer.toolbar wand) ----
   const Composer = ctx.GetService("Composer")
+
+  // ---- Wand: optimize the user's draft prompt ----
+  const optimizing: Record<string, boolean> = {}
+
+  function wandKey(sessionId: string | undefined): string {
+    return sessionId ? sessionId : "draft:" + (Composer.Directory() || "")
+  }
+
+  function optimizeDraft(sessionId: string | undefined) {
+    const key = wandKey(sessionId)
+    if (optimizing[key] || (sessionId && suggesting[sessionId])) return
+    if (!Server.IsLive()) {
+      Toast.Show({ title: "优化提示词失败", description: "当前未连接到 OpenCode 服务，已保留输入框原有内容。", variant: "error" })
+      return
+    }
+    const textAtClick = Composer.Text()
+    if (!textAtClick.trim()) return
+    let directory: string | undefined
+    try {
+      directory = Composer.Directory() || undefined
+    } catch {
+      directory = undefined
+    }
+    optimizing[key] = true
+    changed.Fire()
+    task.spawn(async () => {
+      try {
+        const result = await optimizePrompt(titleApi, {
+          sessionID: sessionId,
+          directory,
+          draft: textAtClick,
+          language: languageOption,
+        })
+        if (!result.text) {
+          Toast.Show({ title: "优化提示词失败", description: "模型返回了空内容，已保留输入框原有内容。", variant: "error" })
+          return
+        }
+        const sameTarget = sessionId ? routedSessionId() === sessionId : !routedSessionId() && wandKey(undefined) === key
+        if (
+          !canApplyOptimized({
+            sameTarget,
+            composing: composerComposing(),
+            textAtClick,
+            textNow: Composer.Text(),
+          })
+        ) {
+          Toast.Info("优化结果未填入", "生成期间输入内容或会话已变化，已保留输入框当前内容。")
+          return
+        }
+        Composer.SetText(result.text)
+        // The optimized text is the user's own prompt: the next click optimizes it again, not "换一句".
+        if (sessionId) delete lastSuggestion[sessionId]
+        Composer.Focus()
+      } catch (cause) {
+        const msg =
+          cause instanceof NoSuggestionModelError
+            ? cause.message
+            : "优化提示词失败：" + (cause instanceof Error && cause.message ? cause.message : String(cause))
+        Toast.Show({ title: "优化提示词失败", description: msg + " 已保留输入框原有内容。", variant: "error" })
+      } finally {
+        delete optimizing[key]
+        changed.Fire()
+      }
+    })
+  }
+
+  function onWandPress(sessionId: string | undefined) {
+    const mode = decideWandMode(Composer.Text(), sessionId ? lastSuggestion[sessionId] : undefined)
+    if (mode === "optimize") {
+      optimizeDraft(sessionId)
+      return
+    }
+    if (sessionId) manualSuggest(sessionId)
+  }
+
+  Composer.TextChanged.Connect(() => changed.Fire())
+
+  ctx.AddSlot({
+    id: "suggest-prompt-draft",
+    at: "composer.toolbar",
+    render: (view, props) => {
+      // Session routes are handled by the suggest-prompt slot below.
+      if (props.sessionId) return null
+      const key = wandKey(undefined)
+      const busy = optimizing[key] === true
+      const text = Composer.Text()
+      const ver = changed.Version()
+      if (!text.trim()) return null
+      return view.Memo("suggest-prompt-draft", ver + ":" + busy + ":" + text.length, () =>
+        busy
+          ? ui.row({ align: "center", px: 4, help: "正在优化提示词…" }, [ui.loader({ w: 14, h: 14 })])
+          : ui.button({
+              icon: "wand",
+              variant: "ghost",
+              size: "small",
+              help: "优化提示词",
+              label: "优化提示词",
+              onPress: view.Handler(() => onWandPress(undefined)),
+            }),
+      )
+    },
+  })
   // Latest reply key already auto-suggested per session
   const suggestedReply: Record<string, string> = {}
   // Last suggestion filled into the composer per session (auto or manual)
@@ -837,21 +940,23 @@ export default plugin.defineWindow((ctx) => {
     render: (view, props) => {
       const sessionId = props.sessionId
       if (!sessionId) return null
-      const busy = suggesting[sessionId] === true
+      const busy = suggesting[sessionId] === true || optimizing[wandKey(sessionId)] === true
       const ver = changed.Version()
-      const hasPrevious = Boolean(lastSuggestion[sessionId])
-      return view.Memo("suggest-prompt-" + sessionId, ver + ":" + busy + ":" + hasPrevious, () =>
+      const mode = decideWandMode(Composer.Text(), lastSuggestion[sessionId])
+      const tip = wandTooltip(mode)
+      return view.Memo("suggest-prompt-" + sessionId, ver + ":" + busy + ":" + mode, () =>
         busy
-          ? ui.row({ align: "center", px: 4, help: "正在猜下一句提示词…" }, [ui.loader({ w: 14, h: 14 })])
+          ? ui.row({ align: "center", px: 4, help: mode === "optimize" ? "正在优化提示词…" : "正在猜下一句提示词…" }, [ui.loader({ w: 14, h: 14 })])
           : ui.button({
               icon: "wand",
               variant: "ghost",
               size: "small",
-              help: hasPrevious ? "重新生成建议提示词" : "猜一句提示词",
-              label: "猜一句提示词",
-              onPress: view.Handler(() => manualSuggest(sessionId)),
+              help: tip,
+              label: tip,
+              onPress: view.Handler(() => onWandPress(sessionId)),
             }),
       )
     },
   })
+
 })
