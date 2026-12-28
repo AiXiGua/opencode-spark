@@ -23,6 +23,7 @@ import {
   alreadySuggested,
   canAutoSuggest,
   generateSuggestion,
+  sameSuggestionModel,
   NoSuggestionModelError,
   summarizeConversation,
 } from "./suggestion"
@@ -779,7 +780,13 @@ export default plugin.defineWindow((ctx) => {
     typeof Composer.InsertText === "function" &&
     typeof Composer.IsEmpty === "function" &&
     typeof Composer.Composing === "function"
-  type Target = { id: string; version: number }
+  function selectedModel() {
+    const model = Composer.Model?.()
+    if (!model) return undefined
+    return { providerID: model.providerId, id: model.modelId, variant: model.variant ?? undefined }
+  }
+
+  type Target = { id: string; version: number; model: ReturnType<typeof selectedModel> }
   let pending: Target | undefined
   let ghost: (Target & { text: string }) | undefined
   let scheduled: Target | undefined
@@ -797,7 +804,7 @@ export default plugin.defineWindow((ctx) => {
   }
 
   function eligible(target: Target) {
-    if (disposed || !supportsGhost || !Server.IsLive()) return false
+    if (disposed || !supportsGhost || !Server.IsLive() || !sameSuggestionModel(target.model, selectedModel())) return false
     const session = Sessions.Get(target.id)
     if (!session || session.messagesVersion !== target.version || !Composer.Active()) return false
     return canAutoSuggest({
@@ -875,7 +882,7 @@ export default plugin.defineWindow((ctx) => {
     if (!supportsGhost || scheduled || pending || ghost || disposed) return
     const session = Sessions.Get(id)
     if (!session || !session.messages) return
-    const target = { id, version: session.messagesVersion }
+    const target = { id, version: session.messagesVersion, model: selectedModel() }
     scheduled = target
     task.spawn(async () => {
       try {
@@ -903,7 +910,7 @@ export default plugin.defineWindow((ctx) => {
     }
     const session = Sessions.Get(id)
     if (!session) return
-    const target = { id, version: session.messagesVersion }
+    const target = { id, version: session.messagesVersion, model: selectedModel() }
     if (!eligible(target)) {
       Toast.Info("暂时无法生成建议", "请确认服务已连接、会话空闲且输入框为空。")
       return
@@ -920,8 +927,13 @@ export default plugin.defineWindow((ctx) => {
       if (pending !== target) return
       try {
         if (!eligible(target)) return
-        const result = await generateSuggestion(titleApi, target.id, { language: languageOption, previousSuggestion })
-        if (pending !== target || !eligible(target)) return
+        const result = await generateSuggestion(titleApi, target.id, {
+          language: languageOption,
+          previousSuggestion,
+          selectedModel: target.model,
+          isCurrent: () => pending === target && eligible(target),
+        })
+        if (pending !== target || !eligible(target) || result.stale) return
         if (!result.summary.hasUser) {
           if (manual) Toast.Info("还没有对话内容", "先和 Agent 对话一轮后，再猜下一句提示词。")
           return
@@ -946,6 +958,9 @@ export default plugin.defineWindow((ctx) => {
     })
   }
 
+  Server.OnEvent("session.model.selected").Connect((event) => {
+    if (event.data?.sessionID === routedSessionId()) cancelSuggestion()
+  })
   Composer.TextChanged.Connect(() => cancelSuggestion())
   Composer.Submitted?.Connect(() => cancelSuggestion())
   ctx.Disposing.Connect(() => {

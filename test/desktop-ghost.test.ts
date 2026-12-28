@@ -28,7 +28,9 @@ function desktop(firstReply?: Promise<string>) {
   Reflect.set(globalThis, "task", { spawn: (job: () => Promise<void>) => jobs.push(job()) })
   const session = { id: "s", busy: false, messages: 2, status: "idle", messagesVersion: 1 }
   const state = { text: "", preview: "", composing: false, attached: false, focused: false, active: true, shell: false, picker: false, dialog: false, route: "s", focusCalls: 0 }
+  let model: { providerId: string; modelId: string; variant?: string } | undefined
   const Composer = {
+    Model: () => model,
     TextChanged: signal(),
     Submitted: signal(),
     Text: () => state.text,
@@ -48,6 +50,7 @@ function desktop(firstReply?: Promise<string>) {
   const forms = signal()
   const prompts: string[] = []
   const notices: string[] = []
+  const requests: Array<{ path: string; body: unknown }> = []
   const Server = {
     Connected: signal(), OnEvent: () => forms, IsLive: () => true, EncodeUri: identity,
     async RequestAsync(method: string, path: string, body: { prompt: string }) {
@@ -58,6 +61,7 @@ function desktop(firstReply?: Promise<string>) {
         { id: "a", type: "assistant", content: [{ type: "text", text: "已修复" }] },
       ]
       if (method === "POST") {
+        requests.push({ path, body })
         prompts.push(body.prompt)
         data = { text: prompts.length === 1 ? await (firstReply ?? "添加测试") : "检查改动" }
       }
@@ -83,7 +87,8 @@ function desktop(firstReply?: Promise<string>) {
   async function drain() {
     while (jobs.length) await jobs.shift()
   }
-  return { commands, mount, drain, jobs, toolbar, session, state, Composer, Sessions, Disposing, forms, prompts, notices }
+  const select = (value: typeof model) => { model = value }
+  return { commands, select, requests, mount, drain, jobs, toolbar, session, state, Composer, Sessions, Disposing, forms, prompts, notices }
 }
 
 test("idle reply previews once, wand regenerates, only explicit acceptance inserts", async () => {
@@ -234,7 +239,7 @@ test("Tab declines synchronously if focus, route, draft or session changes after
 })
 
 test("Tab cannot accept a stale reply, active task, pending question or dismissed suggestion", async () => {
-  for (const reason of ["busy", "question", "version", "dismiss", "route", "dispose"]) {
+  for (const reason of ["busy", "question", "version", "dismiss", "route", "dispose", "model"]) {
     const d = desktop()
     d.mount()
     d.state.focused = true
@@ -242,6 +247,7 @@ test("Tab cannot accept a stale reply, active task, pending question or dismisse
     await d.drain()
     const [tab] = d.commands
     expect(tab.enabled()).toBe(true)
+    if (reason === "model") d.select({ providerId: "p", modelId: "other" })
     if (reason === "busy") d.session.busy = true
     if (reason === "question") d.session.status = "waiting-question"
     if (reason === "version") d.session.messagesVersion++
@@ -262,4 +268,22 @@ test("missing Tab guards leave toolbar acceptance available", async () => {
   await d.drain()
   d.toolbar()[0].onPress()
   expect(d.state).toMatchObject({ text: "添加测试", focused: true })
+})
+
+test("desktop passes the live model to explicit generation and ignores late variant changes", async () => {
+  const reply = Promise.withResolvers<string>()
+  const d = desktop(reply.promise)
+  d.select({ providerId: "p", modelId: "m", variant: "high" })
+  d.mount()
+  d.toolbar().onPress()
+  await Bun.sleep(0)
+  expect(d.requests[0]).toMatchObject({
+    path: "/api/experimental/generate/text",
+    body: { model: { providerID: "p", id: "m", variant: "high" } },
+  })
+  d.select({ providerId: "p", modelId: "m", variant: "low" })
+  reply.resolve("旧建议")
+  await d.drain()
+  expect(d.state.preview).toBe("")
+  expect(d.requests).toHaveLength(1)
 })

@@ -8,6 +8,7 @@ import {
   generateTitleText,
   type TitleApi,
   generateSuggestion,
+  sameSuggestionModel,
   NoSuggestionModelError,
   shouldShowSuggestionBar,
   summarizeConversation,
@@ -317,17 +318,37 @@ export default Plugin.define({
     }
     const hasPendingQuestion = (sessionID: string) => Boolean(getActiveQuestionForm(context, sessionID))
 
+    const routedSession = () => {
+      const route = context.ui.router.current()
+      return route.type === "session" ? route.sessionID : undefined
+    }
+    const selectedModel = () => {
+      const model = context.ui.model.current()
+      if (!model) return undefined
+      return { providerID: model.providerID, id: model.modelID, variant: model.variant }
+    }
+
     const requestSuggestion = async (sessionID: string, manual: boolean, previous?: string): Promise<void> => {
-      if (!sessionID || suggestionState(sessionID).status === "loading") return
+      if (routedSession() !== sessionID || suggestionState(sessionID).status === "loading") return
+      const model = selectedModel()
       const token = (suggestionTokens.get(sessionID) ?? 0) + 1
       suggestionTokens.set(sessionID, token)
+      const isCurrent = () =>
+        suggestionTokens.get(sessionID) === token &&
+        routedSession() === sessionID &&
+        sameSuggestionModel(model, selectedModel()) &&
+        context.data.session.status(sessionID) === "idle" &&
+        !hasPendingQuestion(sessionID)
       setSuggestionState(sessionID, { status: "loading" })
       try {
         const result = await generateSuggestion(suggestionApi, sessionID, {
           language: languageOption(),
           previousSuggestion: previous,
+          selectedModel: model,
+          isCurrent,
         })
         if (suggestionTokens.get(sessionID) !== token) return
+        if (!isCurrent() || result.stale) return setSuggestionState(sessionID, { status: "idle" })
         if (!result.summary.hasUser) {
           setSuggestionState(sessionID, { status: "idle" })
           if (manual) context.ui.toast.show({ title: "猜一句提示词", message: "先和 Agent 对话一轮后，再猜下一句提示词。", variant: "info", sessionID })
@@ -341,6 +362,7 @@ export default Plugin.define({
         setSuggestionState(sessionID, { status: "ready", text: result.text })
       } catch (cause) {
         if (suggestionTokens.get(sessionID) !== token) return
+        if (!isCurrent()) return setSuggestionState(sessionID, { status: "idle" })
         setSuggestionState(sessionID, previous ? { status: "ready", text: previous } : { status: "idle" })
         if (manual) {
           const message = cause instanceof NoSuggestionModelError ? cause.message : "生成建议提示词失败：" + formatErrorMessage(cause)
@@ -351,7 +373,7 @@ export default Plugin.define({
 
     const autoSuggest = async (sessionID: string): Promise<void> => {
       try {
-        if (!sessionID || hasPendingQuestion(sessionID)) return
+        if (sessionID !== routedSession() || hasPendingQuestion(sessionID)) return
         if (context.data.session.status(sessionID) !== "idle") return
         if (suggestionState(sessionID).status === "loading") return
         await context.data.session.message.sync(sessionID)
@@ -359,7 +381,7 @@ export default Plugin.define({
         if (!summary.hasUser || !summary.hasAssistant) return
         const replyKey = summary.latestAssistantID
         if (replyKey && suggestedReplies.get(sessionID) === replyKey) return
-        if (hasPendingQuestion(sessionID)) return
+        if (sessionID !== routedSession() || hasPendingQuestion(sessionID)) return
         if (replyKey) suggestedReplies.set(sessionID, replyKey)
         await requestSuggestion(sessionID, false)
       } catch {
@@ -388,6 +410,9 @@ export default Plugin.define({
       setSuggestionState(sessionID, { status: "idle" })
     }
 
+    const stopModel = context.data.on("session.model.selected", (event) => {
+      if (suggestionStates.has(event.data.sessionID)) dismissSuggestion(event.data.sessionID)
+    })
     const stopIdle = context.data.on("session.idle", (event) => {
       void autoSuggest(event.data.sessionID)
     })
@@ -395,6 +420,7 @@ export default Plugin.define({
       const status = event.data.status as unknown
       const idle = status === "idle" || (typeof status === "object" && status !== null && (status as { type?: string }).type === "idle")
       if (idle) void autoSuggest(event.data.sessionID)
+      else if (suggestionStates.has(event.data.sessionID)) dismissSuggestion(event.data.sessionID)
     })
 
     const stopSuggestionSlot = context.ui.slot({
@@ -429,6 +455,8 @@ export default Plugin.define({
     })
 
     return () => {
+      suggestionTokens.clear()
+      stopModel()
       stopIdle()
       stopStatus()
       stopSuggestionSlot()
