@@ -9,3 +9,55 @@ describe("TUI plugin module export", () => {
     expect(typeof tuiPlugin.setup).toBe("function")
   })
 })
+
+test("TUI idle handler scopes the live selection to its session and cancels fallback on model change", async () => {
+  const listeners = new Map<string, (event: { data: { sessionID: string } }) => void>()
+  const messages = [
+    { type: "user", text: "修复登录" },
+    { type: "assistant", id: "a", content: [{ type: "text", text: "已修复" }] },
+  ]
+  const saved = { providerID: "saved", id: "model" }
+  const selected = { providerID: "live", id: "model", variant: "high" }
+  const reply = Promise.withResolvers<{ text: string }>()
+  const requests: unknown[] = []
+  const cleanup = await tuiPlugin.setup({
+    options: {},
+    client: {
+      session: {
+        get: async () => ({ model: saved }),
+        context: async () => messages,
+        generate: async () => { requests.push("session"); return { text: "fallback" } },
+      },
+      model: { list: async () => [saved, selected], default: async () => saved },
+      agent: { get: async () => ({}) },
+      experimental: { generate: { text: (input: unknown) => { requests.push(input); return reply.promise } } },
+    },
+    data: {
+      on(name: string, listener: (event: { data: { sessionID: string } }) => void) {
+        listeners.set(name, listener)
+        return () => listeners.delete(name)
+      },
+      session: {
+        family: () => [], form: { list: () => [] }, status: () => "idle",
+        message: { sync: async () => {}, list: () => messages },
+      },
+    },
+    ui: {
+      slot: () => () => {},
+      router: { current: () => ({ type: "session", sessionID: "s" }) },
+      model: { current: () => ({ providerID: "live", modelID: "model", variant: "high" }) },
+    },
+  } as unknown as Parameters<typeof tuiPlugin.setup>[0])
+  const fire = (name: string, sessionID: string) => listeners.get(name)!({ data: { sessionID } })
+  fire("session.idle", "other")
+  fire("session.idle", "s")
+  await Bun.sleep(0)
+  expect(requests).toHaveLength(1)
+  expect(requests[0]).toMatchObject({ model: selected })
+  fire("session.model.selected", "s")
+  reply.resolve({ text: "" })
+  await Bun.sleep(0)
+  expect(requests).toHaveLength(1)
+  await cleanup?.()
+  expect(listeners.size).toBe(0)
+})
