@@ -101,3 +101,52 @@ test("autoSuggest false skips both TUI idle events before reading the session", 
   expect(slots).toContain("prompt.footer")
   await cleanup?.()
 })
+
+test("TUI durable store restores on setup without generation and evicts superseded replies", async () => {
+  const disk = { json: "[]" }
+  const listeners = new Map<string, Function>()
+  const assistant = { type: "assistant", id: "a", time: { completed: Date.now() } }
+  let generations = 0
+  let contexts = 0
+  const mount = () => tuiPlugin.setup({
+    options: {},
+    storage: { store: () => [disk, async (edit: (draft: typeof disk) => void) => edit(disk)] },
+    client: {
+      session: {
+        get: async () => ({}),
+        context: async () => { contexts++; return [{ type: "user", text: "问题" }, assistant] },
+        generate: async () => { generations++; return { text: "继续" } },
+      },
+      model: { list: async () => { throw new Error("offline") } },
+    },
+    data: {
+      on(name: string, listener: Function) {
+        listeners.set(name, listener)
+        return () => listeners.delete(name)
+      },
+      session: { family: () => [], form: { list: () => [] }, status: () => "idle" },
+    },
+    ui: {
+      slot: () => () => {},
+      router: { current: () => ({ type: "session", sessionID: "s" }) },
+      model: { current: () => undefined },
+    },
+  } as unknown as Parameters<typeof tuiPlugin.setup>[0])
+  const cleanup = await mount()
+  listeners.get("session.status")!({ data: { sessionID: "s", status: "busy" } })
+  listeners.get("session.idle")!({ data: { sessionID: "s" } })
+  await Bun.sleep(0)
+  expect(disk.json).toContain("继续")
+  await cleanup?.()
+  const close = await mount()
+  await Bun.sleep(0)
+  expect(contexts).toBe(2)
+  expect(generations).toBe(1)
+  await close?.()
+  assistant.id = "b"
+  const last = await mount()
+  await Bun.sleep(0)
+  expect(disk.json).toBe("[]")
+  expect(generations).toBe(1)
+  await last?.()
+})

@@ -23,7 +23,15 @@ afterEach(() => {
   else Reflect.set(globalThis, "task", originalTask)
 })
 
-function desktop(firstReply?: Promise<string>) {
+function disk() {
+  let json: string | null = null
+  return {
+    ReadDataFileAsync: async () => json,
+    WriteDataFileAsync: async (_: string, value: string) => { json = value; return { ok: true } },
+  }
+}
+
+function desktop(firstReply?: Promise<string>, App?: ReturnType<typeof disk>) {
   const jobs: Promise<void>[] = []
   Reflect.set(globalThis, "task", { spawn: (job: () => Promise<void>) => jobs.push(job()) })
   const session = { id: "s", busy: false, messages: 2, status: "idle", messagesVersion: 1 }
@@ -69,12 +77,12 @@ function desktop(firstReply?: Promise<string>) {
       return { ok: true, json: { data } }
     },
   }
-  const services = { Composer, Server, Sessions, Dialog: { AnyOpen: () => state.dialog }, Toast: { Info: (title: string) => notices.push(title) } }
+  const services = { App, Composer, Server, Sessions, Dialog: { AnyOpen: () => state.dialog }, Toast: { Info: (title: string) => notices.push(title) } }
   type Command = { id: string; enabled(): boolean; run(): boolean }
   const commands: Command[] = []
   let render: Function
   const view = { Handler: identity, Memo: (_: string, __: string, build: Function) => build() }
-  function mount(options: { autoSuggest?: boolean; suggestionIdleTimeout?: number } = {}) {
+  function mount(options: { autoSuggest?: boolean; suggestionIdleTimeout?: number; suggestionCache?: boolean } = {}) {
     init({
       options, Disposing, GetService: (name: keyof typeof services) => services[name],
       CreateSignal: () => ({ Fire() {}, Version: () => 1 }), AddDialog() {},
@@ -353,4 +361,67 @@ test("desktop passes the live model to explicit generation and ignores late vari
   await d.drain()
   expect(d.state.preview).toBe("")
   expect(d.requests).toHaveLength(1)
+})
+
+test("Desktop restores the regenerated preview across routes and restarts until Tab consumes it", async () => {
+  const store = disk()
+  const first = desktop(undefined, store)
+  first.mount()
+  first.toolbar().onPress()
+  await first.drain()
+  first.toolbar().onPress()
+  await first.drain()
+  first.Sessions.RoutedChanged.fire(undefined)
+  first.Sessions.RoutedChanged.fire(first.session)
+  await first.drain()
+  expect(first.state.preview).toBe("检查改动")
+  expect(first.requests).toHaveLength(2)
+  first.Disposing.fire()
+
+  const reopened = desktop(undefined, store)
+  reopened.reply.time.completed -= 600_000
+  reopened.mount()
+  await reopened.drain()
+  expect(reopened.state).toMatchObject({ preview: "检查改动", text: "", focusCalls: 0 })
+  expect(reopened.requests).toHaveLength(0)
+  reopened.state.focused = true
+  expect(reopened.commands[0].run()).toBe(true)
+  await reopened.drain()
+  const last = desktop(undefined, store)
+  last.mount()
+  await last.drain()
+  expect(last.state.preview).toBe("")
+  expect(last.requests).toHaveLength(0)
+})
+
+test("Desktop only restores for an eligible unchanged reply and respects dismissal", async () => {
+  const store = disk()
+  const first = desktop(undefined, store)
+  first.mount()
+  first.toolbar().onPress()
+  await first.drain()
+  for (const reason of ["cache", "auto", "draft", "composing", "attached", "model", "edit", "reply"]) {
+    const d = desktop(undefined, store)
+    if (reason === "model") d.select({ providerId: "other", modelId: "m" })
+    if (reason === "reply") d.reply.id = "new"
+    if (reason === "draft") d.state.text = "草稿"
+    if (reason === "composing" || reason === "attached") d.state[reason] = true
+    d.mount({ autoSuggest: reason !== "auto", suggestionCache: reason !== "cache" })
+    if (reason === "edit") {
+      d.Composer.TextChanged.fire("x")
+      d.Composer.TextChanged.fire("")
+    }
+    await d.drain()
+    expect(d.state.preview).toBe("")
+    expect(d.requests).toHaveLength(0)
+  }
+  expect(await store.ReadDataFileAsync()).toBe("[]")
+  const latest = desktop(undefined, store)
+  latest.mount()
+  latest.toolbar().onPress()
+  await latest.drain()
+  expect(latest.state.preview).toBeTruthy()
+  latest.Composer.TextChanged.fire("x")
+  await latest.drain()
+  expect(await store.ReadDataFileAsync()).toBe("[]")
 })
