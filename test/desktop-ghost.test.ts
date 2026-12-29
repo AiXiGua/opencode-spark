@@ -23,11 +23,12 @@ afterEach(() => {
   else Reflect.set(globalThis, "task", originalTask)
 })
 
-function disk() {
-  let json: string | null = null
+function disk(file: string | null = null) {
+  let json = ""
   return {
-    ReadDataFileAsync: async () => json,
-    WriteDataFileAsync: async (_: string, value: string) => { json = value; return { ok: true } },
+    Memory: () => ({ Get: () => json, Set: (value: string) => { json = value } }),
+    ReadDataFileAsync: async () => file,
+    WriteDataFileAsync: async (_: string, value: string) => { file = value; return { ok: true } },
   }
 }
 
@@ -60,11 +61,14 @@ function desktop(firstReply?: Promise<string>, App?: ReturnType<typeof disk>) {
   const prompts: string[] = []
   const notices: string[] = []
   const requests: Array<{ path: string; body: unknown }> = []
+  let contextHook: (() => Promise<void>) | undefined
+  const onContext = (hook: () => Promise<void>) => { contextHook = hook }
   const Server = {
     Connected: signal(), OnEvent: () => forms, IsLive: () => true, EncodeUri: identity,
     async RequestAsync(method: string, path: string, body: { prompt: string }) {
       if (path === "/api/model") return { ok: false }
       let data: unknown = {}
+      if (path.endsWith("/context") && contextHook) await contextHook()
       if (path.endsWith("/context")) data = [
         { id: "u", type: "user", text: "修复登录" },
         reply,
@@ -77,7 +81,7 @@ function desktop(firstReply?: Promise<string>, App?: ReturnType<typeof disk>) {
       return { ok: true, json: { data } }
     },
   }
-  const services = { App, Composer, Server, Sessions, Dialog: { AnyOpen: () => state.dialog }, Toast: { Info: (title: string) => notices.push(title) } }
+  const services = { Store: App, App, Composer, Server, Sessions, Dialog: { AnyOpen: () => state.dialog }, Toast: { Info: (title: string) => notices.push(title) } }
   type Command = { id: string; enabled(): boolean; run(): boolean }
   const commands: Command[] = []
   let render: Function
@@ -101,7 +105,7 @@ function desktop(firstReply?: Promise<string>, App?: ReturnType<typeof disk>) {
     Sessions.Changed.fire({ ...session, status: "busy", busy: true })
     Sessions.Changed.fire(session)
   }
-  return { reply, finishTurn, commands, select, requests, mount, drain, jobs, toolbar, session, state, Composer, Sessions, Disposing, forms, prompts, notices }
+  return { onContext, reply, finishTurn, commands, select, requests, mount, drain, jobs, toolbar, session, state, Composer, Sessions, Disposing, forms, prompts, notices }
 }
 
 test("idle reply previews once, wand regenerates, only explicit acceptance inserts", async () => {
@@ -424,4 +428,108 @@ test("Desktop only restores for an eligible unchanged reply and respects dismiss
   latest.Composer.TextChanged.fire("x")
   await latest.drain()
   expect(await store.ReadDataFileAsync()).toBe("[]")
+})
+
+for (const scenario of ["refresh", "edit", "leave", "new reply", "repeated refresh"]) {
+  test("Desktop pending restore: " + scenario, async () => {
+    const store = disk()
+    const first = desktop(undefined, store)
+    first.mount()
+    first.toolbar().onPress()
+    await first.drain()
+    const before = await store.ReadDataFileAsync()
+    const d = desktop(undefined, store)
+    const started = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    let reads = 0
+    d.onContext(async () => {
+      reads++
+      started.resolve()
+      await resume.promise
+      if (scenario === "repeated refresh") {
+        d.session.messagesVersion++
+        d.Sessions.Changed.fire(d.session)
+      }
+    })
+    d.mount()
+    await started.promise
+    if (scenario === "edit") d.Composer.TextChanged.fire("typing")
+    else if (scenario === "leave") {
+      d.state.route = "other"
+      d.Sessions.RoutedChanged.fire(undefined)
+    } else if (scenario !== "repeated refresh") {
+      if (scenario === "new reply") d.reply.id = "next"
+      d.session.messagesVersion++
+      d.Sessions.Changed.fire(d.session)
+    }
+    resume.resolve()
+    await d.drain()
+    expect(d.state.preview).toBe(scenario === "refresh" ? "添加测试" : "")
+    expect(d.requests).toHaveLength(0)
+    expect(reads).toBeLessThanOrEqual(2)
+    if (scenario === "edit") expect(await store.ReadDataFileAsync()).toBe(before)
+  })
+}
+
+test("Desktop overlapping window writes preserve both dismissal and another session after restart", async () => {
+  const store = disk()
+  const first = desktop(undefined, store)
+  first.mount()
+  first.toolbar().onPress()
+  await first.drain()
+  const write = store.WriteDataFileAsync
+  const blocked = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  store.WriteDataFileAsync = async (file, value) => {
+    if (value === "[]") {
+      blocked.resolve()
+      await resume.promise
+    }
+    return write(file, value)
+  }
+  first.state.focused = true
+  expect(first.commands[0].run()).toBe(true)
+  await blocked.promise
+
+  const other = desktop(undefined, store)
+  other.session.id = other.state.route = "other"
+  other.mount()
+  other.toolbar().onPress()
+  await other.drain()
+  resume.resolve()
+  await first.drain()
+  const file = await store.ReadDataFileAsync()
+  expect(JSON.parse(file!)).toMatchObject([{ session: "other" }])
+  const restarted = desktop(undefined, disk(file))
+  restarted.session.id = restarted.state.route = "other"
+  restarted.mount()
+  await restarted.drain()
+  expect(restarted.state.preview).toBe("添加测试")
+  expect(restarted.requests).toHaveLength(0)
+})
+
+test("Desktop typing during a cache lookup with a different model leaves the original preview intact", async () => {
+  const store = disk()
+  const first = desktop(undefined, store)
+  first.mount()
+  first.toolbar().onPress()
+  await first.drain()
+  const original = await store.ReadDataFileAsync()
+  const next = disk(original)
+  const started = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  next.ReadDataFileAsync = async () => {
+    started.resolve()
+    await resume.promise
+    return original
+  }
+  const d = desktop(undefined, next)
+  d.select({ providerId: "other", modelId: "m" })
+  d.mount()
+  await started.promise
+  d.Composer.TextChanged.fire("draft")
+  resume.resolve()
+  await d.drain()
+  expect(d.state.preview).toBe("")
+  expect(next.Memory().Get()).toBe(original!)
 })
