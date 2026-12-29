@@ -9,7 +9,8 @@ import {
 } from "./title-generate.js"
 
 export const MAX_SUGGESTION_LENGTH = 160
-const MAX_ATTEMPTS = 4
+const MAX_MANUAL_ATTEMPTS = 4
+const DEFAULT_IDLE_SECONDS = 300
 const MAX_CONTEXT_LENGTH = 8_000
 const MAX_FIRST_MESSAGE_LENGTH = 2_000
 
@@ -34,18 +35,19 @@ export function buildSuggestionPrompt(transcript: string, options: SuggestionPro
   const previous = options.previousSuggestion?.trim()
   return [
     "Predict the next message the USER is most likely to send to the coding agent in this conversation.",
-    "Write it from the user's first-person perspective, as a short, specific instruction or question the user would type next, for example: 帮我补一下单元测试 / 提交当前改动并推送 / 把刚才报错的地方修一下.",
+    "Write it from the user's first-person perspective, as a short, specific instruction or question. Never assume approval for actions.",
     "Base it on what the agent just did or asked, and on what remains to be done.",
     "IMPORTANT: Do NOT call any tools and do NOT take any actions. Use only this conversation.",
     "重要要求：请勿调用任何工具，也不要执行任何操作，只根据当前对话内容预测。",
     "Do not answer the agent as if you were the agent, and do not continue the agent's work yourself.",
-    "Output exactly one line: the prompt itself. No quotes, no prefixes such as \"建议：\" or \"Prompt:\", no Markdown, no explanation.",
+    "If the task is complete or there is no clear next message, output only NO_SUGGESTION. Do not invent more work.",
+    "Otherwise output exactly one line: the prompt itself. No quotes, no prefixes such as \"建议：\" or \"Prompt:\", no Markdown, no explanation.",
     "Keep it short, usually under 40 Chinese characters or 20 English words.",
     languageHint,
     ...(previous ? ["", "Previous suggestion: " + previous, "Propose a different next prompt from the previous suggestion."] : []),
     ...(transcript ? ["", "Here is the conversation so far:", "", "<conversation>", transcript, "</conversation>"] : []),
     "",
-    "Reply with only the user's next prompt.",
+    "Reply with only the user's next prompt or NO_SUGGESTION.",
   ].join("\n")
 }
 
@@ -85,6 +87,7 @@ export function sanitizeSuggestion(raw: string | null | undefined): string | nul
   }
   text = text.replace(PREFIX, "").replace(/\s+/g, " ").trim()
   if (!text) return null
+  if (/^(?:NO_SUGGESTION|[-—…。.]+)$/i.test(text)) return null
   const chars = Array.from(text)
   if (chars.length > MAX_SUGGESTION_LENGTH) text = chars.slice(0, MAX_SUGGESTION_LENGTH).join("").trimEnd() + "…"
   return text
@@ -106,6 +109,8 @@ export interface ConversationSummary {
   readonly hasAssistant: boolean
   /** Id of the latest assistant message, used to avoid suggesting twice for the same reply. */
   readonly latestAssistantID?: string
+  /** Only a settled reply after the last user message can seed an automatic suggestion. */
+  readonly replyCompletedAt?: number
   /** True when the latest assistant message finished (has completed time or finish reason) or completion is unknown. */
   readonly latestAssistantCompleted: boolean
 }
@@ -123,12 +128,14 @@ export function summarizeConversation(context: unknown): ConversationSummary {
   let firstUser: string | undefined
   let hasAssistant = false
   let latestAssistantID: string | undefined
+  let replyCompletedAt: number | undefined
   let latestAssistantCompleted = true
   const lines: string[] = []
   for (const item of messages) {
     const msg = record(item)
     if (!msg) continue
     if (msg.type === "user" && typeof msg.text === "string") {
+      replyCompletedAt = undefined
       if (firstUser === undefined) {
         firstUser = msg.text
         continue
@@ -144,8 +151,12 @@ export function summarizeConversation(context: unknown): ConversationSummary {
             .join("\n")
         : ""
       hasAssistant = true
-      latestAssistantID = typeof msg.id === "string" ? msg.id : latestAssistantID
+      latestAssistantID = typeof msg.id === "string" ? msg.id : undefined
       const time = record(msg.time)
+      replyCompletedAt =
+        typeof time?.completed === "number" && !msg.error && msg.finish !== "error" && msg.finish !== "tool-calls"
+          ? time.completed
+          : undefined
       latestAssistantCompleted = Boolean(time?.completed) || typeof msg.finish === "string" || !time
       if (text) lines.push("Assistant: " + text)
     }
@@ -156,7 +167,7 @@ export function summarizeConversation(context: unknown): ConversationSummary {
   const original = "User: " + clipHead(firstUser.trim(), MAX_FIRST_MESSAGE_LENGTH)
   const recent = lines.join("\n\n")
   const transcript = recent ? original + "\n\n" + clipTail(recent, MAX_CONTEXT_LENGTH - original.length - 2) : original
-  return { transcript, hasUser: true, hasAssistant, latestAssistantID, latestAssistantCompleted }
+  return { transcript, hasUser: true, hasAssistant, latestAssistantID, latestAssistantCompleted, replyCompletedAt }
 }
 
 export interface SuggestionResult {
@@ -188,7 +199,17 @@ function recentModel(context: unknown): ModelRefLike | undefined {
   }
 }
 
+// A freshness heuristic, not a provider cache hit signal. OpenCode timestamps are Unix ms.
+export function recentReply(completed: number | undefined, timeout: unknown, now = Date.now()): boolean {
+  const seconds = typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0 ? timeout : DEFAULT_IDLE_SECONDS
+  return completed !== undefined && completed > 0 && completed <= now && now - completed < seconds * 1000
+}
+
 interface SuggestionOptions extends SuggestionPromptOptions {
+  readonly auto?: {
+    readonly idleTimeout?: unknown
+    readonly claimReply: (id: string) => boolean
+  }
   readonly selectedModel?: ModelRefLike
   readonly isCurrent?: () => boolean
 }
@@ -204,6 +225,12 @@ export async function generateSuggestion(
   const empty = { text: null, summary }
   const current = () => options.isCurrent?.() !== false
   if (!summary.hasUser || !current()) return empty
+
+  const auto = options.auto
+  if (auto) {
+    if (!summary.latestAssistantID || !recentReply(summary.replyCompletedAt, auto.idleTimeout)) return empty
+    if (!auto.claimReply(summary.latestAssistantID)) return empty
+  }
 
   const recent = recentModel(context)
   const preferred = options.selectedModel ?? session.model ?? recent
@@ -221,7 +248,7 @@ export async function generateSuggestion(
       const matches = (item: ModelRefLike) => item.providerID === ref.providerID && item.id === ref.id
       if (!available.some(matches) || candidates.some(matches)) continue
       candidates.push({ source: "session", ...ref })
-      if (candidates.length === MAX_ATTEMPTS) break
+      if (auto || candidates.length === MAX_MANUAL_ATTEMPTS) break
     }
     if (!candidates.length) throw new NoSuggestionModelError()
   } else if (preferred) {
@@ -232,18 +259,19 @@ export async function generateSuggestion(
   let sawResponse = false
   // With no catalog and no known model, let the host resolve the session once.
   for (const candidate of candidates.length ? candidates : [undefined]) {
-    if (!current()) return empty
+    if (!current() || (auto && !recentReply(summary.replyCompletedAt, auto.idleTimeout))) return empty
     const model = candidate && {
       providerID: candidate.providerID,
       id: candidate.id,
       ...(candidate.variant ? { variant: candidate.variant } : {}),
     }
-    let result: unknown
+    let text: string | null | undefined
     try {
       // session.generate already supplies the native transcript and cannot override the model.
-      result = sameSuggestionModel(model, session.model)
+      const result = sameSuggestionModel(model, session.model)
         ? await api.generateInSession(sessionID, buildSuggestionPrompt("", options))
         : await api.generateText({ model, prompt: buildSuggestionPrompt(summary.transcript, options) })
+      text = sanitizeSuggestion(extractText(result))
       sawResponse = true
     } catch (cause) {
       lastError = cause
@@ -251,7 +279,8 @@ export async function generateSuggestion(
     if (!current()) return empty
     const latest = readSessionInfo(await api.getSession(sessionID))
     if (!current() || !sameSuggestionModel(session.model, latest.model)) return { ...empty, stale: true }
-    const text = sanitizeSuggestion(extractText(result))
+    // An intentional abstention is a final answer, not a failed provider request.
+    if (text === null) return empty
     if (text && text !== options.previousSuggestion?.trim()) return { text, model: candidate, summary }
   }
   if (!sawResponse && lastError !== undefined) throw lastError

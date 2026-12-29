@@ -1,4 +1,5 @@
 import plugin from "@opencode/plugin"
+import { suggestionCache } from "./suggestion-cache"
 import ui from "@opencode/ui"
 import {
   buildExplainPrompt,
@@ -25,7 +26,6 @@ import {
   generateSuggestion,
   sameSuggestionModel,
   NoSuggestionModelError,
-  summarizeConversation,
 } from "./suggestion"
 import { canApplyOptimized, decideWandMode, optimizePrompt, wandTooltip } from "./optimize"
 
@@ -108,6 +108,7 @@ export default plugin.defineWindow((ctx) => {
           const prevId = prev ? prev.id : null
           const nextId = form ? form.id : null
           activeForms[sessionId] = form
+          if (!form && sessionId === routedSessionId()) restoreSuggestion(sessionId)
           if (form && sessionId === routedSessionId()) cancelSuggestion()
           if (prev && prevId !== nextId) {
             dropFormState(prev)
@@ -796,9 +797,47 @@ export default plugin.defineWindow((ctx) => {
   let ghost: (Target & { text: string }) | undefined
   let scheduled: Target | undefined
   let disposed = false
+  const app = ctx.options.suggestionCache === false ? undefined : ctx.GetService("App")
+  const file = "suggestions-v1.json"
+  const previews = app && suggestionCache({
+    read: () => app.ReadDataFileAsync(file),
+    write: (value) => app.WriteDataFileAsync(file, value),
+  }, ctx.options.suggestionCacheTTL)
+  let restoring: Target | undefined
+  let restoreOnOpen = initial?.id
+
+  function restoreSuggestion(id: string) {
+    if (!previews || ctx.options.autoSuggest === false || restoreOnOpen !== id || activeForms[id] !== null) return
+    const session = Sessions.Get(id)
+    if (!session?.messages || !Composer.Active()) return
+    restoreOnOpen = undefined
+    const target = { id, version: session.messagesVersion, model: selectedModel() }
+    if (pending || scheduled || ghost || !eligible(target) || session.busy) return
+    restoring = target
+    task.spawn(async () => {
+      try {
+        const hit = await previews.restore(id, target.model, () => titleApi.getContext(id))
+        if (!hit || restoring !== target || !eligible(target) || Composer.Picker() || Dialog.AnyOpen()) return
+        Composer.SetGhostText(hit.text, { kind: "suggestion" })
+        ghost = { ...target, text: hit.text }
+        suggestedReply[id] = hit.reply
+        changed.Fire()
+      } catch {
+        // An unavailable context is a cache miss. Never generate on open.
+      } finally {
+        if (restoring === target) restoring = undefined
+      }
+    })
+  }
+
+  function forgetSuggestion(id: string) {
+    if (previews) task.spawn(async () => { await previews.forget(id) })
+  }
 
   // Invalidate even when the user edits then erases, or switches away and back.
   function cancelSuggestion() {
+    restoring = undefined
+    restoreOnOpen = undefined
     scheduled = undefined
     pending = undefined
     if (ghost) {
@@ -848,6 +887,7 @@ export default plugin.defineWindow((ctx) => {
       run: () => {
         if (!ghost || !canAcceptTab()) return false
         const text = ghost.text
+        forgetSuggestion(ghost.id)
         cancelSuggestion()
         Composer.InsertText(text)
         return true
@@ -883,11 +923,6 @@ export default plugin.defineWindow((ctx) => {
       try {
         await new Promise<void>((resolve) => setTimeout(() => resolve(), 600))
         if (scheduled !== target || !eligible(target)) return
-        const summary = summarizeConversation(await getJson(sessionPath(id) + "/context"))
-        if (scheduled !== target || !eligible(target) || !summary.hasUser || !summary.hasAssistant) return
-        const replyKey = summary.latestAssistantID ?? String(target.version)
-        if (alreadySuggested(suggestedReply[id], replyKey)) return
-        suggestedReply[id] = replyKey
         startSuggestion(target, false)
       } catch {
         // Background suggestion failures are silent.
@@ -910,6 +945,7 @@ export default plugin.defineWindow((ctx) => {
       Toast.Info("暂时无法生成建议", "请确认服务已连接、会话空闲且输入框为空。")
       return
     }
+    forgetSuggestion(id)
     const previous = ghost?.id === id ? ghost.text : undefined
     cancelSuggestion()
     // Return focus from the wand immediately. Never steal it when a response arrives.
@@ -928,6 +964,14 @@ export default plugin.defineWindow((ctx) => {
           language: languageOption,
           previousSuggestion,
           selectedModel: target.model,
+          auto: manual ? undefined : {
+            idleTimeout: ctx.options.suggestionIdleTimeout,
+            claimReply: (id) => {
+              if (alreadySuggested(suggestedReply[target.id], id)) return false
+              suggestedReply[target.id] = id
+              return true
+            },
+          },
           isCurrent: () => pending === target && eligible(target),
         })
         if (pending !== target || !eligible(target) || result.stale) return
@@ -936,12 +980,14 @@ export default plugin.defineWindow((ctx) => {
           return
         }
         if (!result.text) {
-          if (manual) Toast.Info("猜一句提示词失败", "模型返回了空内容。")
+          if (manual) Toast.Info("暂无建议", "当前对话没有明确的下一步。")
           return
         }
-        Composer.SetGhostText(result.text, { kind: "suggestion" })
-        ghost = { ...target, text: result.text }
+        const text = result.text
+        Composer.SetGhostText(text, { kind: "suggestion" })
+        ghost = { ...target, text }
         suggestedReply[target.id] = result.summary.latestAssistantID ?? String(target.version)
+        if (previews) task.spawn(async () => { await previews.save(target.id, target.model, result.summary, text) })
       } catch (cause) {
         if (manual && pending === target) {
           Toast.Show({ title: "猜一句提示词失败", description: suggestionErrorText(cause), variant: "error" })
@@ -958,25 +1004,47 @@ export default plugin.defineWindow((ctx) => {
   Server.OnEvent("session.model.selected").Connect((event) => {
     if (event.data?.sessionID === routedSessionId()) cancelSuggestion()
   })
-  Composer.TextChanged.Connect(() => cancelSuggestion())
-  Composer.Submitted?.Connect(() => cancelSuggestion())
+  function dismissPreview() {
+    const target = ghost ?? restoring
+    if (target && target.id === routedSessionId()) forgetSuggestion(target.id)
+    cancelSuggestion()
+  }
+  Composer.TextChanged.Connect((text) => {
+    if (text || ghost || pending || scheduled || restoring) dismissPreview()
+  })
+  Composer.Submitted?.Connect(() => dismissPreview())
   ctx.Disposing.Connect(() => {
     disposed = true
     cancelSuggestion()
   })
+  // Routing to a settled session or updating its metadata is not a completed turn.
+  let runningSession = initial?.busy ? initial.id : undefined
   Server.Connected.Connect((connected) => {
-    if (!connected) cancelSuggestion()
+    if (!connected) {
+      runningSession = undefined
+      cancelSuggestion()
+    }
   })
   Sessions.Changed.Connect((session) => {
     if (!session?.id || session.id !== routedSessionId()) return
-    const target = ghost ?? pending ?? scheduled
+    if (session.busy || session.status === "busy") {
+      restoreOnOpen = undefined
+      restoring = undefined
+    } else restoreSuggestion(session.id)
+    const target = ghost ?? pending ?? scheduled ?? restoring
     if (target && !eligible(target)) cancelSuggestion()
-    if (session.status === "idle" || (session.status === undefined && !session.busy)) scheduleAutoSuggest(session.id)
+    const finished = runningSession === session.id
+    runningSession = session.busy || session.status === "busy" ? session.id : undefined
+    if (finished && !runningSession && (session.status === "idle" || session.status === undefined)) {
+      scheduleAutoSuggest(session.id)
+    }
   })
 
   Sessions.RoutedChanged.Connect((session) => {
     cancelSuggestion()
-    if (session?.id) scheduleAutoSuggest(session.id)
+    runningSession = session?.busy ? session.id : undefined
+    restoreOnOpen = session?.id
+    if (session?.id && !syncingSessions[session.id]) restoreSuggestion(session.id)
   })
 
   ctx.AddSlot({

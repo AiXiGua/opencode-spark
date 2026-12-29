@@ -1,6 +1,7 @@
 import { Plugin, usePlugin } from "@opencode/plugin/tui"
 import { SyntaxStyle, TextAttributes, type ScrollBoxRenderable } from "@opentui/core"
-import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js"
+import { suggestionCache } from "./core/suggestion-cache.js"
+import { createComputed, createRoot, untrack, createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js"
 import {
   buildExplainPrompt,
   decideTitleApply,
@@ -11,7 +12,6 @@ import {
   sameSuggestionModel,
   NoSuggestionModelError,
   shouldShowSuggestionBar,
-  summarizeConversation,
   clampQuestionIndex,
   ExplainCache,
   extractGenerateText,
@@ -328,6 +328,19 @@ export default Plugin.define({
       return { providerID: model.providerID, id: model.modelID, variant: model.variant }
     }
 
+    const previews = (() => {
+      if (context.options.suggestionCache === false || !context.storage) return
+      try {
+        const [data, mutate] = context.storage.store("suggestions-v1", { initial: { json: "[]" } })
+        return suggestionCache({
+          read: async () => data.json,
+          write: (value) => mutate((draft) => { draft.json = value }),
+        }, context.options.suggestionCacheTTL)
+      } catch {
+        return undefined
+      }
+    })()
+
     const requestSuggestion = async (sessionID: string, manual: boolean, previous?: string): Promise<void> => {
       if (routedSession() !== sessionID || suggestionState(sessionID).status === "loading") return
       const model = selectedModel()
@@ -339,12 +352,21 @@ export default Plugin.define({
         sameSuggestionModel(model, selectedModel()) &&
         context.data.session.status(sessionID) === "idle" &&
         !hasPendingQuestion(sessionID)
+      if (manual) void previews?.forget(sessionID)
       setSuggestionState(sessionID, { status: "loading" })
       try {
         const result = await generateSuggestion(suggestionApi, sessionID, {
           language: languageOption(),
           previousSuggestion: previous,
           selectedModel: model,
+          auto: manual ? undefined : {
+            idleTimeout: context.options.suggestionIdleTimeout,
+            claimReply: (id) => {
+              if (suggestedReplies.get(sessionID) === id) return false
+              suggestedReplies.set(sessionID, id)
+              return true
+            },
+          },
           isCurrent,
         })
         if (suggestionTokens.get(sessionID) !== token) return
@@ -356,9 +378,10 @@ export default Plugin.define({
         }
         if (!result.text) {
           setSuggestionState(sessionID, previous ? { status: "ready", text: previous } : { status: "idle" })
-          if (manual) context.ui.toast.show({ title: "猜一句提示词", message: "模型返回了空内容，请稍后重试。", variant: "error", sessionID })
+          if (manual) context.ui.toast.show({ title: "猜一句提示词", message: "当前对话没有明确的下一步。", variant: "info", sessionID })
           return
         }
+        void previews?.save(sessionID, model, result.summary, result.text)
         setSuggestionState(sessionID, { status: "ready", text: result.text })
       } catch (cause) {
         if (suggestionTokens.get(sessionID) !== token) return
@@ -371,23 +394,13 @@ export default Plugin.define({
       }
     }
 
-    const autoSuggest = async (sessionID: string): Promise<void> => {
-      if (context.options.autoSuggest === false) return
-      try {
-        if (sessionID !== routedSession() || hasPendingQuestion(sessionID)) return
-        if (context.data.session.status(sessionID) !== "idle") return
-        if (suggestionState(sessionID).status === "loading") return
-        await context.data.session.message.sync(sessionID)
-        const summary = summarizeConversation(context.data.session.message.list(sessionID))
-        if (!summary.hasUser || !summary.hasAssistant) return
-        const replyKey = summary.latestAssistantID
-        if (replyKey && suggestedReplies.get(sessionID) === replyKey) return
-        if (sessionID !== routedSession() || hasPendingQuestion(sessionID)) return
-        if (replyKey) suggestedReplies.set(sessionID, replyKey)
-        await requestSuggestion(sessionID, false)
-      } catch {
-        // Background suggestion failures are silent.
-      }
+    // session.status and session.idle may both signal the end of one turn.
+    let runningSession: string | undefined
+    const autoSuggest = (sessionID: string) => {
+      if (runningSession !== sessionID || context.data.session.status(sessionID) !== "idle") return
+      runningSession = undefined
+      if (context.options.autoSuggest === false || routedSession() !== sessionID || hasPendingQuestion(sessionID)) return
+      void requestSuggestion(sessionID, false)
     }
 
     const sendSuggestion = async (sessionID: string): Promise<void> => {
@@ -398,6 +411,7 @@ export default Plugin.define({
       setSuggestionState(sessionID, { status: "idle" })
       try {
         await context.client.session.prompt({ sessionID, text })
+        void previews?.forget(sessionID)
       } catch (cause) {
         setSuggestionState(sessionID, { status: "ready", text })
         context.ui.toast.show({ title: "发送建议失败", message: formatErrorMessage(cause), variant: "error", sessionID })
@@ -411,17 +425,46 @@ export default Plugin.define({
       setSuggestionState(sessionID, { status: "idle" })
     }
 
+    const stopRestore = createRoot((dispose) => {
+      let previous: string | undefined
+      createComputed(() => {
+        const id = routedSession()
+        untrack(() => {
+          if (previous === id) return
+          if (previous) dismissSuggestion(previous)
+          previous = id
+          if (!id || !previews || context.options.autoSuggest === false || hasPendingQuestion(id) ||
+            context.data.session.status(id) !== "idle" || suggestionSending.has(id)) return
+          const model = selectedModel()
+          const token = (suggestionTokens.get(id) ?? 0) + 1
+          suggestionTokens.set(id, token)
+          void previews.restore(id, model, () => suggestionApi.getContext(id)).then((hit) => {
+            if (!hit || suggestionTokens.get(id) !== token || routedSession() !== id ||
+              !sameSuggestionModel(model, selectedModel()) || hasPendingQuestion(id) ||
+              context.data.session.status(id) !== "idle") return
+            suggestedReplies.set(id, hit.reply)
+            setSuggestionState(id, { status: "ready", text: hit.text })
+          }).catch(() => {})
+        })
+      })
+      return dispose
+    })
+
     const stopModel = context.data.on("session.model.selected", (event) => {
-      if (suggestionStates.has(event.data.sessionID)) dismissSuggestion(event.data.sessionID)
+      if (suggestionTokens.has(event.data.sessionID)) dismissSuggestion(event.data.sessionID)
     })
     const stopIdle = context.data.on("session.idle", (event) => {
-      void autoSuggest(event.data.sessionID)
+      autoSuggest(event.data.sessionID)
     })
     const stopStatus = context.data.on("session.status", (event) => {
       const status = event.data.status as unknown
       const idle = status === "idle" || (typeof status === "object" && status !== null && (status as { type?: string }).type === "idle")
-      if (idle) void autoSuggest(event.data.sessionID)
-      else if (suggestionStates.has(event.data.sessionID)) dismissSuggestion(event.data.sessionID)
+      const id = event.data.sessionID
+      if (idle) autoSuggest(id)
+      else {
+        if (routedSession() === id) runningSession = id
+        if (suggestionTokens.has(id)) dismissSuggestion(id)
+      }
     })
 
     const stopSuggestionSlot = context.ui.slot({
@@ -436,7 +479,10 @@ export default Plugin.define({
             const current = suggestionState(sessionID)
             void requestSuggestion(sessionID, true, current.status === "ready" ? current.text : undefined)
           }}
-          onDismiss={() => dismissSuggestion(sessionID)}
+          onDismiss={() => {
+            void previews?.forget(sessionID)
+            dismissSuggestion(sessionID)
+          }}
         />
       ),
     })
@@ -456,6 +502,7 @@ export default Plugin.define({
     })
 
     return () => {
+      stopRestore()
       suggestionTokens.clear()
       stopModel()
       stopIdle()
