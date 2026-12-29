@@ -8,7 +8,12 @@ const model = { providerID: "p", id: "m", variant: "high" }
 
 function storage() {
   let json = "invalid"
-  return { read: async () => json, write: async (value: string) => { json = value } }
+  return {
+    latest: () => json,
+    read: async () => json,
+    write: async (value: string) => { json = value },
+    mutate: async (edit: (raw: string) => string) => { json = edit(json) },
+  }
 }
 
 test("only matching model and reply restore, without persisting the conversation or renewing TTL", async () => {
@@ -41,12 +46,37 @@ test("LRU keeps 200 sessions and a recent hit survives eviction", async () => {
 test("dismissal during context validation wins, and disk failure is a miss", async () => {
   const disk = storage()
   const cache = suggestionCache(disk, undefined)
-  await cache.save("s", model, summary, "继续")
+  await cache.save("s", model, summary, "继续", "old")
   expect(await cache.restore("s", model, async () => {
-    await cache.forget("s")
+    await cache.forget("s", "old")
     return messages
   })).toBeUndefined()
-  disk.read = async () => { throw new Error("unavailable") }
+  disk.mutate = async () => { throw new Error("unavailable") }
   await cache.save("s", model, summary, "继续")
   expect(await cache.restore("s", model, async () => messages)).toBeUndefined()
+})
+
+test("independent windows cannot restore a deleted session while saving another", async () => {
+  const disk = storage()
+  const a = suggestionCache(disk, undefined)
+  const b = suggestionCache(disk, undefined)
+  await a.save("A", model, summary, "old", "r1")
+  await Promise.all([a.forget("A", "r1"), b.save("B", model, summary, "new")])
+  expect(await b.restore("A", model, async () => messages)).toBeUndefined()
+  expect((await a.restore("B", model, async () => messages))?.text).toBe("new")
+})
+
+test("legacy entries gain a revision and stale dismissals cannot delete an identical regeneration", async () => {
+  const disk = storage()
+  await disk.write(JSON.stringify([{
+    session: "s", reply: "a", selection: JSON.stringify(["p", "m", "high"]), text: "继续", created: Date.now(),
+  }]))
+  const a = suggestionCache(disk, undefined)
+  const b = suggestionCache(disk, undefined)
+  const hit = await a.restore("s", model, async () => messages)
+  expect(hit?.revision).toBeTruthy()
+  await b.save("s", model, summary, "继续", "replacement")
+  expect(a.isCurrent("s", hit!.revision)).toBe(false)
+  await a.forget("s", hit!.revision)
+  expect((await a.restore("s", model, async () => messages))?.revision).toBe("replacement")
 })

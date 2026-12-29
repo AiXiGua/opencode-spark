@@ -1,5 +1,5 @@
 import plugin from "@opencode/plugin"
-import { suggestionCache } from "./suggestion-cache"
+import { previewRevision, suggestionCache } from "./suggestion-cache"
 import ui from "@opencode/ui"
 import {
   buildExplainPrompt,
@@ -794,14 +794,30 @@ export default plugin.defineWindow((ctx) => {
 
   type Target = { id: string; version: number; model: ReturnType<typeof selectedModel> }
   let pending: Target | undefined
-  let ghost: (Target & { text: string }) | undefined
+  let ghost: (Target & { text: string; revision: string }) | undefined
   let scheduled: Target | undefined
   let disposed = false
-  const app = ctx.options.suggestionCache === false ? undefined : ctx.GetService("App")
-  const file = "suggestions-v1.json"
-  const previews = app && suggestionCache({
-    read: () => app.ReadDataFileAsync(file),
-    write: (value) => app.WriteDataFileAsync(file, value),
+  const store = ctx.options.suggestionCache === false ? undefined : ctx.GetService("Store")?.Memory("suggestions-v1", "")
+  const previews = store && suggestionCache({
+    latest: () => store.Get(),
+    async mutate(edit) {
+      // Window VMs share Store.Memory. Recheck it after the first file read,
+      // then edit and publish synchronously before yielding to the disk write.
+      const file = "suggestions-v1.json"
+      const app = ctx.GetService("App")
+      const initial = store.Get() || await app.ReadDataFileAsync(file) || "[]"
+      const raw = store.Get() || initial
+      let next = edit(raw)
+      if (store.Get() !== next) store.Set(next)
+      if (raw === next) return
+      // A slower writer must not leave an older snapshot on disk.
+      while (true) {
+        await app.WriteDataFileAsync(file, next)
+        const latest = store.Get()
+        if (!latest || latest === next) return
+        next = latest
+      }
+    },
   }, ctx.options.suggestionCacheTTL)
   let restoring: Target | undefined
   let restoreOnOpen = initial?.id
@@ -816,12 +832,25 @@ export default plugin.defineWindow((ctx) => {
     restoring = target
     task.spawn(async () => {
       try {
-        const hit = await previews.restore(id, target.model, () => titleApi.getContext(id))
-        if (!hit || restoring !== target || !eligible(target) || Composer.Picker() || Dialog.AnyOpen()) return
-        Composer.SetGhostText(hit.text, { kind: "suggestion" })
-        ghost = { ...target, text: hit.text }
-        suggestedReply[id] = hit.reply
-        changed.Fire()
+        // A refreshed inbox can bump messagesVersion without changing the reply.
+        // Recheck context once. Edits, navigation and busy events cancel both attempts.
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const current = () => restoring === target && eligible(target)
+          const hit = await previews.restore(id, target.model, () => titleApi.getContext(id), current)
+          if (restoring !== target) return
+          const latest = Sessions.Get(id)
+          if (latest && latest.messagesVersion !== target.version) {
+            target.version = latest.messagesVersion
+            if (!eligible(target)) return
+            continue
+          }
+          if (!hit || !current() || !previews.isCurrent(id, hit.revision) || Composer.Picker() || Dialog.AnyOpen()) return
+          Composer.SetGhostText(hit.text, { kind: "suggestion" })
+          ghost = { ...target, text: hit.text, revision: hit.revision }
+          suggestedReply[id] = hit.reply
+          changed.Fire()
+          return
+        }
       } catch {
         // An unavailable context is a cache miss. Never generate on open.
       } finally {
@@ -830,8 +859,11 @@ export default plugin.defineWindow((ctx) => {
     })
   }
 
-  function forgetSuggestion(id: string) {
-    if (previews) task.spawn(async () => { await previews.forget(id) })
+  function forgetSuggestion() {
+    const visible = ghost
+    if (previews && visible && visible.id === routedSessionId()) {
+      task.spawn(async () => { await previews.forget(visible.id, visible.revision) })
+    }
   }
 
   // Invalidate even when the user edits then erases, or switches away and back.
@@ -887,7 +919,7 @@ export default plugin.defineWindow((ctx) => {
       run: () => {
         if (!ghost || !canAcceptTab()) return false
         const text = ghost.text
-        forgetSuggestion(ghost.id)
+        forgetSuggestion()
         cancelSuggestion()
         Composer.InsertText(text)
         return true
@@ -945,7 +977,7 @@ export default plugin.defineWindow((ctx) => {
       Toast.Info("暂时无法生成建议", "请确认服务已连接、会话空闲且输入框为空。")
       return
     }
-    forgetSuggestion(id)
+    forgetSuggestion()
     const previous = ghost?.id === id ? ghost.text : undefined
     cancelSuggestion()
     // Return focus from the wand immediately. Never steal it when a response arrives.
@@ -985,9 +1017,10 @@ export default plugin.defineWindow((ctx) => {
         }
         const text = result.text
         Composer.SetGhostText(text, { kind: "suggestion" })
-        ghost = { ...target, text }
+        const revision = previewRevision()
+        ghost = { ...target, text, revision }
         suggestedReply[target.id] = result.summary.latestAssistantID ?? String(target.version)
-        if (previews) task.spawn(async () => { await previews.save(target.id, target.model, result.summary, text) })
+        if (previews) task.spawn(async () => { await previews.save(target.id, target.model, result.summary, text, revision) })
       } catch (cause) {
         if (manual && pending === target) {
           Toast.Show({ title: "猜一句提示词失败", description: suggestionErrorText(cause), variant: "error" })
@@ -1005,8 +1038,7 @@ export default plugin.defineWindow((ctx) => {
     if (event.data?.sessionID === routedSessionId()) cancelSuggestion()
   })
   function dismissPreview() {
-    const target = ghost ?? restoring
-    if (target && target.id === routedSessionId()) forgetSuggestion(target.id)
+    forgetSuggestion()
     cancelSuggestion()
   }
   Composer.TextChanged.Connect((text) => {
@@ -1031,7 +1063,7 @@ export default plugin.defineWindow((ctx) => {
       restoreOnOpen = undefined
       restoring = undefined
     } else restoreSuggestion(session.id)
-    const target = ghost ?? pending ?? scheduled ?? restoring
+    const target = ghost ?? pending ?? scheduled
     if (target && !eligible(target)) cancelSuggestion()
     const finished = runningSession === session.id
     runningSession = session.busy || session.status === "busy" ? session.id : undefined
