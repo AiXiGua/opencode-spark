@@ -11,17 +11,18 @@ describe("TUI plugin module export", () => {
 })
 
 test("TUI idle handler scopes the live selection to its session and cancels fallback on model change", async () => {
-  const listeners = new Map<string, (event: { data: { sessionID: string } }) => void>()
+  const listeners = new Map<string, (event: { data: { sessionID: string; status?: { type: string } } }) => void>()
+  const time = { completed: Date.now() - 60_000 }
   const messages = [
     { type: "user", text: "修复登录" },
-    { type: "assistant", id: "a", content: [{ type: "text", text: "已修复" }] },
+    { type: "assistant", id: "a", time, content: [{ type: "text", text: "已修复" }] },
   ]
   const saved = { providerID: "saved", id: "model" }
   const selected = { providerID: "live", id: "model", variant: "high" }
   const reply = Promise.withResolvers<{ text: string }>()
   const requests: unknown[] = []
   const cleanup = await tuiPlugin.setup({
-    options: {},
+    options: { suggestionIdleTimeout: 30 },
     client: {
       session: {
         get: async () => ({ model: saved }),
@@ -33,13 +34,12 @@ test("TUI idle handler scopes the live selection to its session and cancels fall
       experimental: { generate: { text: (input: unknown) => { requests.push(input); return reply.promise } } },
     },
     data: {
-      on(name: string, listener: (event: { data: { sessionID: string } }) => void) {
+      on(name: string, listener: (event: { data: { sessionID: string; status?: { type: string } } }) => void) {
         listeners.set(name, listener)
         return () => listeners.delete(name)
       },
       session: {
         family: () => [], form: { list: () => [] }, status: () => "idle",
-        message: { sync: async () => {}, list: () => messages },
       },
     },
     ui: {
@@ -49,7 +49,17 @@ test("TUI idle handler scopes the live selection to its session and cancels fall
     },
   } as unknown as Parameters<typeof tuiPlugin.setup>[0])
   const fire = (name: string, sessionID: string) => listeners.get(name)!({ data: { sessionID } })
+  fire("session.idle", "s")
+  await Bun.sleep(0)
+  expect(requests).toHaveLength(0)
+  listeners.get("session.status")!({ data: { sessionID: "s", status: { type: "busy" } } })
+  fire("session.idle", "s")
+  await Bun.sleep(0)
+  expect(requests).toHaveLength(0)
+  time.completed = Date.now()
+  listeners.get("session.status")!({ data: { sessionID: "s", status: { type: "busy" } } })
   fire("session.idle", "other")
+  listeners.get("session.status")!({ data: { sessionID: "s", status: { type: "idle" } } })
   fire("session.idle", "s")
   await Bun.sleep(0)
   expect(requests).toHaveLength(1)
@@ -62,13 +72,13 @@ test("TUI idle handler scopes the live selection to its session and cancels fall
   expect(listeners.size).toBe(0)
 })
 
-test("autoSuggest false skips both TUI idle events before syncing messages", async () => {
+test("autoSuggest false skips both TUI idle events before reading the session", async () => {
   const listeners = new Map<string, Function>()
   const slots: string[] = []
-  let syncs = 0
+  let reads = 0
   const cleanup = await tuiPlugin.setup({
     options: { autoSuggest: false },
-    client: {},
+    client: { session: { get: async () => { reads++; return {} } } },
     data: {
       on(name: string, listener: Function) {
         listeners.set(name, listener)
@@ -76,7 +86,6 @@ test("autoSuggest false skips both TUI idle events before syncing messages", asy
       },
       session: {
         family: () => [], form: { list: () => [] }, status: () => "idle",
-        message: { sync: async () => { syncs++ }, list: () => [] },
       },
     },
     ui: {
@@ -84,10 +93,11 @@ test("autoSuggest false skips both TUI idle events before syncing messages", asy
       router: { current: () => ({ type: "session", sessionID: "s" }) },
     },
   } as unknown as Parameters<typeof tuiPlugin.setup>[0])
+  listeners.get("session.status")!({ data: { sessionID: "s", status: { type: "busy" } } })
   for (const name of ["session.idle", "session.status"]) {
     listeners.get(name)!({ data: { sessionID: "s", status: "idle" } })
   }
-  expect(syncs).toBe(0)
+  expect(reads).toBe(0)
   expect(slots).toContain("prompt.footer")
   await cleanup?.()
 })

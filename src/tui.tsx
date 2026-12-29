@@ -11,7 +11,6 @@ import {
   sameSuggestionModel,
   NoSuggestionModelError,
   shouldShowSuggestionBar,
-  summarizeConversation,
   clampQuestionIndex,
   ExplainCache,
   extractGenerateText,
@@ -345,6 +344,14 @@ export default Plugin.define({
           language: languageOption(),
           previousSuggestion: previous,
           selectedModel: model,
+          auto: manual ? undefined : {
+            idleTimeout: context.options.suggestionIdleTimeout,
+            claimReply: (id) => {
+              if (suggestedReplies.get(sessionID) === id) return false
+              suggestedReplies.set(sessionID, id)
+              return true
+            },
+          },
           isCurrent,
         })
         if (suggestionTokens.get(sessionID) !== token) return
@@ -356,7 +363,7 @@ export default Plugin.define({
         }
         if (!result.text) {
           setSuggestionState(sessionID, previous ? { status: "ready", text: previous } : { status: "idle" })
-          if (manual) context.ui.toast.show({ title: "猜一句提示词", message: "模型返回了空内容，请稍后重试。", variant: "error", sessionID })
+          if (manual) context.ui.toast.show({ title: "猜一句提示词", message: "当前对话没有明确的下一步。", variant: "info", sessionID })
           return
         }
         setSuggestionState(sessionID, { status: "ready", text: result.text })
@@ -371,23 +378,13 @@ export default Plugin.define({
       }
     }
 
-    const autoSuggest = async (sessionID: string): Promise<void> => {
-      if (context.options.autoSuggest === false) return
-      try {
-        if (sessionID !== routedSession() || hasPendingQuestion(sessionID)) return
-        if (context.data.session.status(sessionID) !== "idle") return
-        if (suggestionState(sessionID).status === "loading") return
-        await context.data.session.message.sync(sessionID)
-        const summary = summarizeConversation(context.data.session.message.list(sessionID))
-        if (!summary.hasUser || !summary.hasAssistant) return
-        const replyKey = summary.latestAssistantID
-        if (replyKey && suggestedReplies.get(sessionID) === replyKey) return
-        if (sessionID !== routedSession() || hasPendingQuestion(sessionID)) return
-        if (replyKey) suggestedReplies.set(sessionID, replyKey)
-        await requestSuggestion(sessionID, false)
-      } catch {
-        // Background suggestion failures are silent.
-      }
+    // session.status and session.idle may both signal the end of one turn.
+    let runningSession: string | undefined
+    const autoSuggest = (sessionID: string) => {
+      if (runningSession !== sessionID || context.data.session.status(sessionID) !== "idle") return
+      runningSession = undefined
+      if (context.options.autoSuggest === false || routedSession() !== sessionID || hasPendingQuestion(sessionID)) return
+      void requestSuggestion(sessionID, false)
     }
 
     const sendSuggestion = async (sessionID: string): Promise<void> => {
@@ -415,13 +412,17 @@ export default Plugin.define({
       if (suggestionStates.has(event.data.sessionID)) dismissSuggestion(event.data.sessionID)
     })
     const stopIdle = context.data.on("session.idle", (event) => {
-      void autoSuggest(event.data.sessionID)
+      autoSuggest(event.data.sessionID)
     })
     const stopStatus = context.data.on("session.status", (event) => {
       const status = event.data.status as unknown
       const idle = status === "idle" || (typeof status === "object" && status !== null && (status as { type?: string }).type === "idle")
-      if (idle) void autoSuggest(event.data.sessionID)
-      else if (suggestionStates.has(event.data.sessionID)) dismissSuggestion(event.data.sessionID)
+      const id = event.data.sessionID
+      if (idle) autoSuggest(id)
+      else {
+        if (routedSession() === id) runningSession = id
+        if (suggestionStates.has(id)) dismissSuggestion(id)
+      }
     })
 
     const stopSuggestionSlot = context.ui.slot({

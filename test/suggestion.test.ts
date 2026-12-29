@@ -7,6 +7,7 @@ import {
   canApplySuggestion,
   canAutoSuggest,
   generateSuggestion,
+  recentReply,
   NoSuggestionModelError,
   sanitizeSuggestion,
   shouldShowSuggestionBar,
@@ -43,6 +44,7 @@ describe("suggestion prompt", () => {
     expect(prompt).toContain("Do NOT call any tools")
     expect(prompt).toContain("请勿调用任何工具")
     expect(prompt).toContain("one line")
+    expect(prompt).toContain("NO_SUGGESTION")
     expect(prompt).toContain("简体中文")
     expect(prompt).toContain("<conversation>\nUser: hi\n</conversation>")
     expect(prompt).not.toContain("Previous suggestion:")
@@ -67,6 +69,9 @@ describe("sanitizeSuggestion", () => {
     ["「继续」", "继续"],
     ["  spaced   words  \nsecond", "spaced words"],
     ["   ", null],
+    ["NO_SUGGESTION", null],
+    ['建议：“NO_SUGGESTION”', null],
+    ["…", null],
     [null, null],
   ]
   for (const [input, expected] of cases) {
@@ -170,6 +175,62 @@ function fakeApi(opts: { context?: unknown; models?: unknown; sessionModel?: { p
   }
   return { api, calls }
 }
+
+describe("automatic suggestion budget", () => {
+  const auto = { claimReply: () => true }
+  const fresh = () => [conversation[0], { ...conversation[1], time: { completed: Date.now() } }]
+  const sessionModel = { providerID: "anthropic", id: "claude-opus" }
+
+  test("checks age in milliseconds against a positive timeout in seconds", () => {
+    const now = 1_000_000
+    for (const invalid of [undefined, -1, 0, Infinity, "60"]) {
+      expect(recentReply(now - 299_999, invalid, now)).toBe(true)
+      expect(recentReply(now - 300_000, invalid, now)).toBe(false)
+    }
+    expect(recentReply(now - 1_000, 1, now)).toBe(false)
+    expect(recentReply(now + 1, 1, now)).toBe(false)
+    expect(recentReply(undefined, 1, now)).toBe(false)
+  })
+
+  test("skips stale, failed, unfinished and superseded replies before listing models", async () => {
+    for (const context of [
+      conversation, [...fresh(), conversation[0]],
+      [conversation[0], { ...fresh()[1], finish: "error" }],
+      [conversation[0], { ...fresh()[1], time: {} }],
+      [conversation[0], { ...fresh()[1], finish: "tool-calls" }],
+    ]) {
+      const { api, calls } = fakeApi({ context })
+      let lists = 0
+      api.listModels = async () => { lists++; return models }
+      expect((await generateSuggestion(api, "s", { auto })).text).toBeNull()
+      expect(lists).toBe(0)
+      expect(calls).toHaveLength(0)
+    }
+  })
+
+  test("an automatic provider failure stops after one call", async () => {
+    const { api, calls } = fakeApi({ context: fresh(), sessionModel, fail: ["anthropic/claude-opus"] })
+    await expect(generateSuggestion(api, "s", { auto })).rejects.toThrow("Model unavailable")
+    expect(calls).toHaveLength(1)
+  })
+
+  test("empty and explicit abstentions end automatic and manual attempts", async () => {
+    for (const mode of [auto, undefined]) {
+      for (const reply of ["", "NO_SUGGESTION", "…"]) {
+        const { api, calls } = fakeApi({ context: fresh(), sessionModel, replies: { "anthropic/claude-opus": reply } })
+        expect((await generateSuggestion(api, "s", { auto: mode })).text).toBeNull()
+        expect(calls).toHaveLength(1)
+      }
+    }
+  })
+
+  test("a repeated suggestion cannot trigger a second automatic attempt", async () => {
+    const { api, calls } = fakeApi({ context: fresh(), sessionModel })
+    const result = await generateSuggestion(api, "s", { auto, previousSuggestion: "帮我补一下单元测试" })
+    expect(result.text).toBeNull()
+    expect(calls).toHaveLength(1)
+  })
+})
 
 describe("generateSuggestion", () => {
   test("uses the saved model and native prefix without embedding the transcript again", async () => {

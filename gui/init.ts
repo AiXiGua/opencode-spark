@@ -25,7 +25,6 @@ import {
   generateSuggestion,
   sameSuggestionModel,
   NoSuggestionModelError,
-  summarizeConversation,
 } from "./suggestion"
 import { canApplyOptimized, decideWandMode, optimizePrompt, wandTooltip } from "./optimize"
 
@@ -883,11 +882,6 @@ export default plugin.defineWindow((ctx) => {
       try {
         await new Promise<void>((resolve) => setTimeout(() => resolve(), 600))
         if (scheduled !== target || !eligible(target)) return
-        const summary = summarizeConversation(await getJson(sessionPath(id) + "/context"))
-        if (scheduled !== target || !eligible(target) || !summary.hasUser || !summary.hasAssistant) return
-        const replyKey = summary.latestAssistantID ?? String(target.version)
-        if (alreadySuggested(suggestedReply[id], replyKey)) return
-        suggestedReply[id] = replyKey
         startSuggestion(target, false)
       } catch {
         // Background suggestion failures are silent.
@@ -928,6 +922,14 @@ export default plugin.defineWindow((ctx) => {
           language: languageOption,
           previousSuggestion,
           selectedModel: target.model,
+          auto: manual ? undefined : {
+            idleTimeout: ctx.options.suggestionIdleTimeout,
+            claimReply: (id) => {
+              if (alreadySuggested(suggestedReply[target.id], id)) return false
+              suggestedReply[target.id] = id
+              return true
+            },
+          },
           isCurrent: () => pending === target && eligible(target),
         })
         if (pending !== target || !eligible(target) || result.stale) return
@@ -936,7 +938,7 @@ export default plugin.defineWindow((ctx) => {
           return
         }
         if (!result.text) {
-          if (manual) Toast.Info("猜一句提示词失败", "模型返回了空内容。")
+          if (manual) Toast.Info("暂无建议", "当前对话没有明确的下一步。")
           return
         }
         Composer.SetGhostText(result.text, { kind: "suggestion" })
@@ -964,19 +966,28 @@ export default plugin.defineWindow((ctx) => {
     disposed = true
     cancelSuggestion()
   })
+  // Routing to a settled session or updating its metadata is not a completed turn.
+  let runningSession = initial?.busy ? initial.id : undefined
   Server.Connected.Connect((connected) => {
-    if (!connected) cancelSuggestion()
+    if (!connected) {
+      runningSession = undefined
+      cancelSuggestion()
+    }
   })
   Sessions.Changed.Connect((session) => {
     if (!session?.id || session.id !== routedSessionId()) return
     const target = ghost ?? pending ?? scheduled
     if (target && !eligible(target)) cancelSuggestion()
-    if (session.status === "idle" || (session.status === undefined && !session.busy)) scheduleAutoSuggest(session.id)
+    const finished = runningSession === session.id
+    runningSession = session.busy || session.status === "busy" ? session.id : undefined
+    if (finished && !runningSession && (session.status === "idle" || session.status === undefined)) {
+      scheduleAutoSuggest(session.id)
+    }
   })
 
   Sessions.RoutedChanged.Connect((session) => {
     cancelSuggestion()
-    if (session?.id) scheduleAutoSuggest(session.id)
+    runningSession = session?.busy ? session.id : undefined
   })
 
   ctx.AddSlot({
